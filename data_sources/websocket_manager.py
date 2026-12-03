@@ -22,6 +22,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config import Config  # 读取全局配置与开关
+from config import USER_AGENT
 from config import (
     WHEWS_WS_URLS,
     is_whews_url,
@@ -260,7 +261,7 @@ class WebSocketManager:
             return "jian"
         if "wolfx.jp" in normalized:
             return "wolfx"
-        if normalized == NOWQUAKE_CENCINT_WSS_URL:
+        if normalized == NOWQUAKE_CENCINT_WSS_URL.strip().lower().rstrip("/") or "nowquake.cn" in normalized:
             return "nowquake"
         if normalized == P2PQUAKE_WSS_URL or "p2pquake" in normalized:
             return "p2pquake"
@@ -381,8 +382,9 @@ class WebSocketManager:
                 return adapter
             # 旧专线 URL 不再建连；若仍出现在配置中则跳过
             return None
-        # Nowquake CENC 烈度速报
-        if (url or "").strip().lower().rstrip("/") == NOWQUAKE_CENCINT_WSS_URL:
+        # Nowquake CENC 烈度速报（V2）
+        _nq = (url or "").strip().lower().rstrip("/")
+        if _nq == NOWQUAKE_CENCINT_WSS_URL.strip().lower().rstrip("/") or "api-cencint-public.nowquake.cn" in _nq:
             from adapters.nowquake_cencint_adapter import NowquakeCencintAdapter
             adapter = NowquakeCencintAdapter('cenc-ir', url)
             adapter._manager_source_type = 'cenc-ir'
@@ -1057,7 +1059,8 @@ class WebSocketManager:
                     ping_interval=self.ping_interval,
                     ping_timeout=self.ping_timeout,
                     close_timeout=self.close_timeout,
-                    open_timeout=self.open_timeout
+                    open_timeout=self.open_timeout,
+                    user_agent_header=USER_AGENT,
                 ) as websocket:
                     if is_jian_project_url(url or ""):
                         note_jian_connect_result(
@@ -1103,7 +1106,10 @@ class WebSocketManager:
                         )
 
                     # Nowquake：建连后 HTTP 拉取最新一条烈度速报（仅一次，后续靠 WS 推送）
-                    if norm_url == NOWQUAKE_CENCINT_WSS_URL:
+                    if (
+                        norm_url == NOWQUAKE_CENCINT_WSS_URL.strip().lower().rstrip("/")
+                        or "api-cencint-public.nowquake.cn" in norm_url
+                    ):
                         from adapters.nowquake_cencint_adapter import NowquakeCencintAdapter
                         if isinstance(adapter, NowquakeCencintAdapter):
                             await self._nowquake_bootstrap_latest(adapter, source_name)
@@ -1869,7 +1875,10 @@ class WebSocketManager:
             return "pancakes"
         if is_custom_data_source_url(url or ""):
             return "other"
-        if normalized_url == NOWQUAKE_CENCINT_WSS_URL:
+        if (
+            normalized_url == NOWQUAKE_CENCINT_WSS_URL.strip().lower().rstrip("/")
+            or "api-cencint-public.nowquake.cn" in normalized_url
+        ):
             return "other"
         return "other"
     

@@ -186,7 +186,8 @@ WOLFX_VIRTUAL_SOURCE_KEYS: Tuple[str, ...] = (
 )
 WOLFX_MASTER_KEY = "wolfx://master"  # Wolfx 总开关逻辑键（全局辅助源，参考 EQSC）
 AUX_SOURCES_MASTER_KEY = "aux://master"  # 辅助数据源总开关（Wolfx / EQSC / P2PQuake / PancakesAPI）
-NOWQUAKE_CENCINT_WSS_URL = "wss://api-cencint-public.nowquake.cn/websocket"  # Nowquake CENC 烈度速报
+NOWQUAKE_CENCINT_WSS_URL = "wss://api-cencint-public.nowquake.cn/v2/websocket"  # Nowquake CENC 烈度速报 V2
+NOWQUAKE_CENCINT_WSS_URL_LEGACY = "wss://api-cencint-public.nowquake.cn/websocket"  # V1（配置迁移用）
 
 # PancakesAPI（api.aloys23.link）全局辅助 WebSocket：/api/v1/alert/ws/all 聚合
 # 文档: https://wiki.aloys23.link/wiki/PancakesAPI/%E8%81%9A%E5%90%88
@@ -681,6 +682,8 @@ def p2pquake_master_enabled(enabled_sources: Dict[str, Any]) -> bool:
 
 # 应用版本号（用于更新说明弹窗“仅展示一次”及关于页）
 APP_VERSION = "2.10.0"  # 当前程序版本
+# HTTP / WebSocket User-Agent（面板在线展示形如 EarthquakeScroller/<version>）
+USER_AGENT = f"EarthquakeScroller/{APP_VERSION}"
 
 # 自动更新清单默认 URL（可在设置-关于中修改）
 AUTO_UPDATE_MANIFEST_URL_DEFAULT = "https://gitee.com/jian0786/Rolling-Subtitle/raw/main/update/manifest.json"  # 默认更新清单（Gitee）
@@ -1955,6 +1958,29 @@ class Config:
                 self.enabled_sources[new_url] = on
             logger.info(f"已迁移 PancakesAPI WebSocket：{legacy} → {new_url}")
 
+    def _migrate_nowquake_cencint_ws_url(self) -> None:
+        """Nowquake CENC 烈度速报：旧 V1 /websocket → V2 /v2/websocket。"""
+        legacy = NOWQUAKE_CENCINT_WSS_URL_LEGACY
+        new_url = NOWQUAKE_CENCINT_WSS_URL
+        if legacy == new_url:
+            return
+        # 兼容带尾斜杠的旧键
+        candidates = [legacy, legacy.rstrip("/") + "/", legacy.rstrip("/")]
+        moved_on = False
+        found = False
+        for key in list(self.enabled_sources.keys()):
+            low = str(key).strip().lower().rstrip("/")
+            if low in {c.lower().rstrip("/") for c in candidates}:
+                found = True
+                on = bool(self.enabled_sources.pop(key))
+                moved_on = moved_on or on
+        if found:
+            if new_url not in self.enabled_sources or moved_on:
+                self.enabled_sources[new_url] = moved_on or bool(
+                    self.enabled_sources.get(new_url, False)
+                )
+            logger.info(f"已迁移 Nowquake CENC 烈度速报 WebSocket：{legacy} → {new_url}")
+
     def _ensure_http_poll_interval_defaults(self) -> None:
         """补全已知 HTTP 源的默认轮询间隔（不覆盖用户已设值）。"""
         for url, default_sec in DEFAULT_HTTP_POLL_INTERVALS.items():
@@ -2368,6 +2394,7 @@ class Config:
             raw_sources = config_data.get('ENABLED_SOURCES', {})
             self.enabled_sources = dict(raw_sources) if isinstance(raw_sources, dict) else {}
             self._migrate_pancakes_ws_url()
+            self._migrate_nowquake_cencint_ws_url()
             removed_ws = self._enforce_public_ws_sources()
             if removed_ws:
                 logger.info(f"已清理非公开 WebSocket 数据源: {removed_ws}")
@@ -2598,6 +2625,7 @@ class Config:
     def _build_ws_urls_ordered(self) -> List[str]:
         """按主提供者构建 ws_urls；Wolfx / P2P / Nowquake 为全局辅助源。"""
         self._migrate_pancakes_ws_url()
+        self._migrate_nowquake_cencint_ws_url()
         self._enforce_public_ws_sources()
         self._disable_whews_dedicated_endpoints()
         self._migrate_whews_url_keys_to_master()

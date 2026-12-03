@@ -27,9 +27,6 @@ beautifulsoup4>=4.11.0
 # 离线 TTS（Windows SAPI）
 pyttsx3>=2.90
 
-# Nowquake CENC 烈度速报 forecast（Base64+Zstd）解压
-zstandard>=0.22.0
-
 # 系统通知：默认 Qt 托盘（Win10/11）；可选原生 WinRT Toast（均不使用 PowerShell）
 # winsdk>=1.0.0b9
 # windows-toasts>=1.3.0

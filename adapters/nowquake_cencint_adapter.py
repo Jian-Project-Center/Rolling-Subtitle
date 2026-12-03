@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Nowquake CENC 烈度速报 WebSocket / HTTP 适配器。
+"""Nowquake CENC 烈度速报 WebSocket / HTTP 适配器（V2）。
 
 文档：https://doc.nowquake.cn/?url=./docs/cencint.json
-WS：wss://api-cencint-public.nowquake.cn/websocket
+WS：wss://api-cencint-public.nowquake.cn/v2/websocket
 HTTP：https://api-cencint-public.nowquake.cn （首连建议 GET 一次详情，后续靠 WS 推送）
 """
 
 from __future__ import annotations
 
-import base64
-import json
 from typing import Any, Dict, Optional
 
 import requests
@@ -26,7 +24,7 @@ NOWQUAKE_CENCINT_ORG = "中国地震台网中心地震烈度速报"
 
 
 class NowquakeCencintAdapter(BaseAdapter):
-    """解析 Nowquake CENC 烈度速报（heartbeat / data）。"""
+    """解析 Nowquake CENC 烈度速报 V2（heartbeat / report / collection）。"""
 
     def __init__(self, source_name: str, source_url: str):
         """初始化并准备事件去重状态。"""
@@ -34,61 +32,88 @@ class NowquakeCencintAdapter(BaseAdapter):
         self._last_event_key = ""
 
     def parse(self, raw_data: Any) -> Optional[Dict[str, Any]]:
-        """解析 WebSocket JSON（忽略 heartbeat，处理 data）。"""
+        """解析 WebSocket / HTTP JSON。"""
         if isinstance(raw_data, str):
             try:
+                import json
+
                 raw_data = json.loads(raw_data)
             except (json.JSONDecodeError, TypeError, ValueError):
                 return None
         if not isinstance(raw_data, dict):
             return None
 
-        msg_type = str(raw_data.get("type") or "").strip().lower()
-        if msg_type == "heartbeat":
+        schema_type = str((raw_data.get("schema") or {}).get("type") or "").strip()
+        if schema_type == "cenc-intensity-stream":
             return None
-        # WS 推送带 type=data；HTTP 详情无 type，按 eq_id 识别
-        if msg_type and msg_type != "data":
-            return None
-        if not raw_data.get("eq_id") and not raw_data.get("hypocenter"):
-            return None
-        return self._parse_event(raw_data)
+        if schema_type == "cenc-intensity-report-collection":
+            items = raw_data.get("data") if isinstance(raw_data.get("data"), list) else []
+            last = None
+            for item in items:
+                if isinstance(item, dict):
+                    parsed = self._parse_v2_report(item)
+                    if parsed:
+                        last = parsed
+            return last
+        if schema_type == "cenc-intensity-report":
+            return self._parse_v2_report(raw_data)
+        # 无 schema 时不当业务（V2 必有 schema）
+        return None
 
     def fetch_latest_event(self, timeout: float = 12.0) -> Optional[Dict[str, Any]]:
-        """首连 HTTP 拉取最新事件详情（仅一次，不做持续轮询）。"""
+        """首连 HTTP 拉取最新事件完整报（仅一次，不做持续轮询）。"""
         try:
-            last = requests.get(
-                f"{NOWQUAKE_CENCINT_HTTP_BASE}/lastid",
+            listing = requests.get(
+                f"{NOWQUAKE_CENCINT_HTTP_BASE}/v2/events",
+                params={"offset": 0, "limit": 1},
                 timeout=timeout,
             )
-            last.raise_for_status()
-            last_body = last.json()
-            eq_id = ""
-            if isinstance(last_body, dict):
-                eq_id = str(last_body.get("eq_id") or "").strip()
-            if not eq_id:
-                logger.debug("[cenc-ir/nowquake] /lastid 无有效 eq_id")
+            if listing.status_code in (404, 410):
+                logger.debug("[cenc-ir/nowquake] /v2/events 无可用事件")
+                return None
+            listing.raise_for_status()
+            body = listing.json()
+            rows = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(rows, list) or not rows:
+                logger.debug("[cenc-ir/nowquake] /v2/events 空列表")
+                return None
+            event_id = str((rows[0] or {}).get("eventId") or "").strip()
+            if not event_id:
+                logger.debug("[cenc-ir/nowquake] /v2/events 无有效 eventId")
                 return None
             detail = requests.get(
-                f"{NOWQUAKE_CENCINT_HTTP_BASE}/event/{eq_id}",
+                f"{NOWQUAKE_CENCINT_HTTP_BASE}/v2/events/{event_id}",
                 timeout=timeout,
             )
-            detail.raise_for_status()
-            body = detail.json()
-            if not isinstance(body, dict):
+            if detail.status_code in (404, 410):
+                logger.debug("[cenc-ir/nowquake] 事件 %s 已撤销或不可用", event_id)
                 return None
-            # 与 WS data 包对齐，便于同一套解析
-            if "type" not in body:
-                body = dict(body)
-                body["type"] = "data"
-            return self.parse(body)
+            detail.raise_for_status()
+            report = detail.json()
+            if not isinstance(report, dict):
+                return None
+            return self.parse(report)
         except Exception as e:
             logger.warning(f"[cenc-ir/nowquake] 首连拉取最新烈度速报失败: {e}")
             return None
 
-    def _parse_event(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """将 EventDetail / WsData 转为内部 cenc-ir 标准结构。"""
-        place_name = str(data.get("hypocenter") or "").strip()
-        shock_raw = data.get("happen_time")
+    def _parse_v2_report(self, envelope: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """将 V2Report 转为内部 cenc-ir 标准结构。"""
+        schema_type = str((envelope.get("schema") or {}).get("type") or "").strip()
+        if schema_type and schema_type != "cenc-intensity-report":
+            return None
+
+        meta = envelope.get("metadata") if isinstance(envelope.get("metadata"), dict) else {}
+        identity = meta.get("identity") if isinstance(meta.get("identity"), dict) else {}
+        timestamps = meta.get("timestamps") if isinstance(meta.get("timestamps"), dict) else {}
+        data = envelope.get("data") if isinstance(envelope.get("data"), dict) else {}
+        event = data.get("event") if isinstance(data.get("event"), dict) else {}
+        report = data.get("report") if isinstance(data.get("report"), dict) else {}
+        details = data.get("details") if isinstance(data.get("details"), dict) else {}
+        epicenter = event.get("epicenter") if isinstance(event.get("epicenter"), dict) else {}
+
+        place_name = str(epicenter.get("name") or "").strip()
+        shock_raw = event.get("originTime")
         if not place_name and not shock_raw:
             return None
 
@@ -103,26 +128,32 @@ class NowquakeCencintAdapter(BaseAdapter):
             except Exception:
                 shock_time = str(shock_raw)
 
-        mag = self._safe_float(data.get("magnitude"), 0.0)
-        lat = self._safe_float(data.get("latitude"), 0.0)
-        lon = self._safe_float(data.get("longitude"), 0.0)
-        depth = self._safe_float(data.get("depth"), 0.0)
-        event_id = str(data.get("eq_id") or "").strip()
-        update_time = str(data.get("update_time") or "").strip()
+        mag = self._safe_float(event.get("magnitude"), 0.0)
+        lat = self._safe_float(epicenter.get("latitude"), 0.0)
+        lon = self._safe_float(epicenter.get("longitude"), 0.0)
+        depth = self._safe_float(event.get("depth"), 0.0)
+        event_id = str(identity.get("eventId") or event.get("eventId") or "").strip()
+        report_number = int(identity.get("reportNumber") or report.get("reportNumber") or 0)
+        update_time = str(
+            timestamps.get("updatedAt") or report.get("internalUpdateTime") or ""
+        ).strip()
         if not event_id:
             event_id = f"nowquake_{shock_time}_{lat}_{lon}"
 
-        # 同事件无实质变化则跳过（update_time / 最大烈度 / 台站数）
         stations_raw = data.get("stations") if isinstance(data.get("stations"), list) else []
-        max_int = self._safe_float(data.get("maxintensity"), 0.0)
-        dedup_key = f"{event_id}|{update_time}|{mag}|{max_int}|{len(stations_raw)}"
+        max_int = self._safe_float(details.get("maximumIntensity"), 0.0)
+        dedup_key = f"{event_id}|{report_number}|{update_time}"
         if self._last_event_key == dedup_key:
             return None
         self._last_event_key = dedup_key
 
         stations = [self._normalize_station(s) for s in stations_raw if isinstance(s, dict)]
-        info_text = str(data.get("info") or "").strip()
-        contour = self._decode_forecast_geojson(data.get("forecast"))
+        info_text = ""
+        if details.get("info") is not None:
+            info_text = str(details.get("info") or "").strip()
+        contour = data.get("intensityContours")
+        if not isinstance(contour, dict):
+            contour = None
 
         result: Dict[str, Any] = {
             "type": "report",
@@ -137,7 +168,8 @@ class NowquakeCencintAdapter(BaseAdapter):
             "event_id": event_id,
             "max_intensity": max_int if max_int > 0 else None,
             "maxIntensity": max_int if max_int > 0 else None,
-            "raw_data": data,
+            "report_number": report_number,
+            "raw_data": envelope,
         }
         if info_text:
             result["cenc_ir_intensity_info_text"] = info_text
@@ -147,8 +179,9 @@ class NowquakeCencintAdapter(BaseAdapter):
             result["cenc_ir_contour_geojson"] = contour
 
         logger.info(
-            "[cenc-ir/nowquake] 解析: eq_id=%s place=%s M%s stations=%s contour=%s",
+            "[cenc-ir/nowquake] 解析: eq_id=%s report=%s place=%s M%s stations=%s contour=%s",
             event_id,
+            report_number,
             place_name,
             mag,
             len(stations),
@@ -184,42 +217,6 @@ class NowquakeCencintAdapter(BaseAdapter):
             if placename:
                 out.setdefault("placeName", placename)
         return out
-
-    @staticmethod
-    def _decode_forecast_geojson(forecast: Any) -> Optional[Dict[str, Any]]:
-        """解压 forecast（Base64 + Zstandard）为 GeoJSON FeatureCollection。"""
-        if forecast is None or forecast == "":
-            return None
-        try:
-            s = forecast
-            if isinstance(s, (bytes, bytearray)):
-                s = s.decode("utf-8", errors="ignore")
-            if not isinstance(s, str):
-                return None
-            s = s.strip()
-            # 示例形如 "\"KLUv/...\""（JSON 字符串再包一层）
-            if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
-                try:
-                    s = json.loads(s)
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    s = s[1:-1]
-            if not isinstance(s, str) or not s:
-                return None
-            raw = base64.b64decode(s)
-            try:
-                import zstandard  # type: ignore
-            except ImportError:
-                logger.warning("[cenc-ir/nowquake] 未安装 zstandard，跳过等震线解压")
-                return None
-            text = zstandard.ZstdDecompressor().decompress(raw)
-            obj = json.loads(text)
-            if isinstance(obj, list):
-                return {"type": "FeatureCollection", "features": obj}
-            if isinstance(obj, dict):
-                return obj
-        except Exception as e:
-            logger.debug(f"[cenc-ir/nowquake] forecast 解压失败: {e}")
-        return None
 
     def _safe_float(self, value: Any, default: float = 0.0) -> float:
         """安全转换为浮点数。"""
