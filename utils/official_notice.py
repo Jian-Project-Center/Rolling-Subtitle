@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 import requests
 
-from config import APP_VERSION
+from config import APP_VERSION, USER_AGENT
 from utils.logger import get_logger
 from utils.timezone_utils import utc_to_display
 
@@ -19,7 +19,6 @@ logger = get_logger()
 
 POLL_INTERVAL_MS = 15_000
 FETCH_URL = "https://api.sismotide.top/api/v1/notifications/updates"
-USER_AGENT = f"EarthquakeScroller/{APP_VERSION}"
 
 TYPE_LABEL = {
     "UPDATE": "更新通知",

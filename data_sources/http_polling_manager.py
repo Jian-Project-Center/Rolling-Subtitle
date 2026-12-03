@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config import (
     Config,
-    APP_VERSION,
+    USER_AGENT,
     P2PQUAKE_HTTP_SOURCE_KEYS,
     JIAN_TYPHOON_HTTP_KEYS,
 )
@@ -67,7 +67,7 @@ class HTTPPollingConnection:
         self.last_request_time = 0.0
         self._session = requests.Session()
         self._session.headers.update({
-            'User-Agent': f'EarthquakeScroller/{APP_VERSION}'
+            'User-Agent': USER_AGENT,
         })
         self._session.proxies = {
             'http': None,

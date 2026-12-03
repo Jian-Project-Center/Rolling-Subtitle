@@ -19,13 +19,11 @@ from typing import Any, Dict, Optional, Tuple
 import requests
 from packaging.version import parse as parse_version
 
-from config import APP_VERSION, AUTO_UPDATE_MANIFEST_URL_DEFAULT
+from config import APP_VERSION, AUTO_UPDATE_MANIFEST_URL_DEFAULT, USER_AGENT
 from utils.logger import get_logger
 from utils.resource_path import get_executable_path
 
 logger = get_logger()
-
-USER_AGENT = f"EarthquakeScroller/{APP_VERSION}"
 
 # 与 build_lite.spec 中 onedir 名称一致（空格 + V + 版本号）
 def portable_dist_folder_name(version: str) -> str:

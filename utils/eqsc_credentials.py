@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import requests
 
+from config import USER_AGENT
 from utils.logger import get_logger
 
 logger = get_logger()
@@ -54,7 +55,7 @@ def _bearer_headers(token: str) -> Dict[str, str]:
     return {
         "Authorization": f"Bearer {(token or '').strip()}",
         "Accept": "application/json",
-        "User-Agent": "RollingSubtitle-EQSC/1.0",
+        "User-Agent": USER_AGENT,
     }
 
 
