@@ -278,6 +278,103 @@ def _shindo_group_label(value: Any) -> str:
     return text
 
 
+# 日文地名中间点（全角/半角等）→ U+00B7；部分环境对 U+30FB(・) 易显示为 ?
+_JMA_MIDDLE_DOT_RE = re.compile(r"[・･·•∙⋅／/]")
+# 已被替换成 ASCII ? 的「汉字?汉字」中间点
+_JMA_CORRUPTED_DOT_RE = re.compile(
+    r"(?<=[\u4e00-\u9fff\u3040-\u30ff])\?(?=[\u4e00-\u9fff\u3040-\u30ff])"
+)
+
+
+def normalize_jma_area_name(name: Any) -> str:
+    """统一 JMA 分区地名中间点，避免 ・ 在部分环境显示为 ?。"""
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    text = _JMA_MIDDLE_DOT_RE.sub("\u00b7", text)
+    text = _JMA_CORRUPTED_DOT_RE.sub("\u00b7", text)
+    return text
+
+
+# Wolfx / JMA 特别地震信息 product → 官方产品中文名（字幕【】标头）
+# VYSE52 定期解说 ≠ 临时警戒
+JMA_SPECIAL_EQ_PRODUCT_TITLES = {
+    "VYSE50": "南海海槽地震临时信息",
+    "VYSE51": "南海海槽地震临时信息解说",
+    "VYSE52": "南海海槽地震相关解说信息",
+    "VYSE60": "北海道、三陆近海后续地震注意信息",
+}
+
+
+def jma_special_eq_organization(product: Any) -> str:
+    """按 product 生成字幕机构标头，勿写死笼统「南海海槽相关情报」。"""
+    key = str(product or "").strip().upper()
+    mapped = JMA_SPECIAL_EQ_PRODUCT_TITLES.get(key, "")
+    if mapped:
+        return f"日本气象厅{mapped}"
+    return "日本气象厅特别地震信息"
+
+
+def jma_special_eq_place_title(report: Any, product: Any) -> str:
+    """
+    地点/标题：优先官方 title / label / kind；
+    无则回退 product 中文名。
+    """
+    data = report if isinstance(report, dict) else {}
+    title = str(data.get("title") or "").strip()
+    label = str(data.get("label") or "").strip()
+    kind = str(data.get("kind") or "").strip()
+    key = str(product or "").strip().upper()
+    mapped = JMA_SPECIAL_EQ_PRODUCT_TITLES.get(key, "")
+    if title:
+        if label and label not in title:
+            return f"{title}（{label}）"
+        return title
+    if label:
+        return label
+    if kind:
+        return kind
+    if mapped:
+        return mapped
+    return key or "特别地震信息"
+
+
+def summarize_jma_special_eq_text(text: Any, max_chars: int = 160) -> str:
+    """
+    南海海槽/北海道三陆情报结论摘要（可选工具）。
+
+    滚动字幕已改为播官方全文，默认路径不再调用本函数；
+    若外部需要短摘要可复用。优先抽取「特段の変化は…」等结论，否则截首句。
+    """
+    raw = str(text or "").replace("\n", " ").replace("\r", " ").replace("\u3000", " ")
+    t = re.sub(r"\s+", " ", raw).strip()
+    if not t:
+        return ""
+
+    conclusion_pats = (
+        r"[^。．]*特段の変化は観測されていません[^。．]*[。．]?",
+        r"[^。．]*相対的に高まっている[^。．]*[。．]?",
+        r"[^。．]*相対的に高まった[^。．]*[。．]?",
+        r"[^。．]*巨大地震注意[^。．]*[。．]?",
+        r"[^。．]*臨時情報[^。．]*[。．]?",
+        r"[^。．]*調査中[^。．]*[。．]?",
+    )
+    picked = ""
+    for pat in conclusion_pats:
+        m = re.search(pat, t)
+        if m:
+            picked = m.group(0).strip()
+            break
+    if not picked:
+        m = re.search(r"[^。．]+[。．]", t)
+        picked = (m.group(0) if m else t).strip()
+
+    limit = max(40, int(max_chars or 160))
+    if len(picked) > limit:
+        return picked[: limit - 1].rstrip() + "…"
+    return picked
+
+
 def format_jma_intensity_areas_detail(areas: Any) -> str:
     """
     Jian / JMA ``intensityAreas`` → 滚动字幕用分区震度摘要。
@@ -292,7 +389,7 @@ def format_jma_intensity_areas_detail(areas: Any) -> str:
     for item in areas:
         if not isinstance(item, dict):
             continue
-        name = str(item.get("name") or "").strip()
+        name = normalize_jma_area_name(item.get("name"))
         if not name:
             continue
         label = _shindo_group_label(item.get("intensity"))

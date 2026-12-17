@@ -8,6 +8,7 @@ HTTP轮询管理器
 import time
 import threading
 import json
+import random
 import requests
 from typing import Dict, Callable, Optional, Any
 
@@ -63,6 +64,8 @@ class HTTPPollingConnection:
         self._last_data_hash = None
         self._last_error_log_time = 0.0
         self._last_error_msg = ""
+        self._rate_limit_until = 0.0
+        self._rate_limit_streak = 0
         self.last_request_ok = False
         self.last_request_time = 0.0
         self._session = requests.Session()
@@ -96,6 +99,9 @@ class HTTPPollingConnection:
             while self._running:
                 try:
                     now = time.time()
+                    if now < self._rate_limit_until:
+                        time.sleep(min(1.0, max(0.1, self._rate_limit_until - now)))
+                        continue
                     if now - self._last_poll_time >= self.poll_interval:
                         self._last_poll_time = now
                         self._poll_once(message_callback)
@@ -106,15 +112,53 @@ class HTTPPollingConnection:
         thread = threading.Thread(target=poll_loop, daemon=True, name=f"HTTPPoll-{self.source_name}")
         thread.start()
 
+    @staticmethod
+    def _parse_retry_after_seconds(response: requests.Response) -> Optional[float]:
+        """解析 Retry-After（秒数或 HTTP 日期）；无效则返回 None。"""
+        raw = (response.headers.get("Retry-After") or "").strip()
+        if not raw:
+            return None
+        try:
+            return max(1.0, float(raw))
+        except ValueError:
+            pass
+        try:
+            from email.utils import parsedate_to_datetime
+
+            dt = parsedate_to_datetime(raw)
+            return max(1.0, dt.timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def _apply_rate_limit_backoff(self, response: Optional[requests.Response] = None) -> float:
+        """429 退避：优先 Retry-After，否则按连击指数延长，返回等待秒数。"""
+        self._rate_limit_streak = min(8, self._rate_limit_streak + 1)
+        wait = None
+        if response is not None:
+            wait = self._parse_retry_after_seconds(response)
+        if wait is None:
+            wait = min(300.0, 30.0 * (2 ** (self._rate_limit_streak - 1)))
+        self._rate_limit_until = time.time() + wait
+        return wait
+
     def _poll_once(self, message_callback: Callable[[str, Dict], None]):
         try:
             verify = self._request_verify_ssl()
             response = self._session.get(self.url, timeout=15, verify=verify)
             self.last_request_time = time.time()
             self.last_request_ok = response.status_code == 200
+            if response.status_code == 429:
+                wait = self._apply_rate_limit_backoff(response)
+                self._log_error_throttled(
+                    f"HTTP 429（上游限流，{wait:.0f}s 后再试）",
+                    level="warning",
+                )
+                return
             if response.status_code != 200:
                 self._log_error_throttled(f"HTTP {response.status_code}")
                 return
+            self._rate_limit_streak = 0
+            self._rate_limit_until = 0.0
             try:
                 data = response.json()
             except json.JSONDecodeError:
@@ -137,13 +181,16 @@ class HTTPPollingConnection:
             self.last_request_time = time.time()
             self._log_error_throttled(str(e))
 
-    def _log_error_throttled(self, msg: str):
+    def _log_error_throttled(self, msg: str, level: str = "error"):
         now = time.time()
         if msg == self._last_error_msg and now - self._last_error_log_time < 60:
             return
         self._last_error_msg = msg
         self._last_error_log_time = now
-        logger.error(f"[{self.source_name}] 轮询失败: {msg}")
+        if level == "warning":
+            logger.warning(f"[{self.source_name}] 轮询失败: {msg}")
+        else:
+            logger.error(f"[{self.source_name}] 轮询失败: {msg}")
 
     def stop(self):
         self._running = False
@@ -229,6 +276,9 @@ class HTTPPollingManager:
             startup_delay = (
                 HTTP_POLL_STARTUP_STAGGER_SEC * http_started_index if stagger else 0.0
             )
+            # 台风与同 IP 其它 /get 共用 1 次/秒限额，首包再错开一点降低 429
+            if url in JIAN_TYPHOON_HTTP_KEYS:
+                startup_delay += 1.5 + random.uniform(0.0, 2.0)
             http_started_index += 1
             connection.start(self.message_callback, startup_delay=startup_delay)
             logger.info(f"已启动HTTP轮询: {source_name}（首包延迟 {startup_delay:.1f}s）")

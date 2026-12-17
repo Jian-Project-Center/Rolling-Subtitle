@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
     QDialog, QLabel, QScrollArea, QPushButton, QFrame, QSystemTrayIcon, QAction,
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QPoint, QEvent
-from PyQt5.QtGui import QIcon, QResizeEvent, QMoveEvent, QMouseEvent
+from PyQt5.QtGui import QIcon, QResizeEvent, QMoveEvent, QMouseEvent, QCursor
 from typing import Dict, Any, Optional, Union, List, Tuple, Set
 
 # 添加项目根目录到路径
@@ -28,6 +28,7 @@ from config import (
     CHANGELOG_TEXT,
     APP_DECLARATION_TEXT,
     JIAN_MASTER_KEY,
+    WHEWS_MASTER_KEY,
     JIAN_TYPHOON_HTTP,
     WOLFX_ALL_EEW_URL,
     WOLFX_CWA_EEW_URL,
@@ -37,6 +38,11 @@ from config import (
     PANCAKES_WS_ALL_URL,
     EQSC_WS_URL,
     DATA_PROVIDER_WHEWS,
+    DATA_PROVIDER_JIAN,
+    DATA_PROVIDER_CAPQHT,
+    CAPQHT_MASTER_KEY,
+    any_capqht_source_enabled,
+    capqht_internal_enabled,
     wolfx_master_enabled,
     pancakes_master_enabled,
     active_weather_source,
@@ -106,6 +112,7 @@ _MSG_PROVENANCE_KEYS: Tuple[str, ...] = (
     "whews",
     "eqsc",
     "jian",
+    "capqht",
     "pancakes",
     "type",
     "event_id",
@@ -186,9 +193,9 @@ class MainWindow(QMainWindow):
         self.initialized = False
         self.current_display_type = None
         self._switching_to_report = False
-        # Jian 聚合快照未入缓冲前不开始速报轮播，字幕保持加载提示
+        # 主源聚合快照未入缓冲前不开始速报轮播，字幕保持加载提示
         self._jian_snapshot_seen = False
-        self._report_order_ready = not self._should_wait_jian_order()
+        self._report_order_ready = not self._should_wait_main_snapshot_order()
         # 当前正在显示的消息（用于检查更新）
         self._current_displaying_message: Optional[MessageItem] = None
         # 待更新的消息（如果当前显示的消息收到更新，等滚动完成后替换）
@@ -206,6 +213,9 @@ class MainWindow(QMainWindow):
 
         # 告警序列控制器（懒初始化：在 _setup_ui 创建 scrolling_text 后注入）
         self.alert_controller: Optional[AlertController] = None
+        # 已取消的预警事件（跨源同源：CAPQHT jma 取消后抑制 wolfx_jma_eew 续报）
+        self._cancelled_warning_events: Dict[str, float] = {}  # event_id -> 过期 monotonic
+        self._cancelled_warning_ttl_sec = 600.0
         
         # 设置窗口引用
         self.settings_window = None
@@ -230,6 +240,13 @@ class MainWindow(QMainWindow):
         self._move_save_timer = QTimer(self)
         self._move_save_timer.setSingleShot(True)
         self._move_save_timer.timeout.connect(self._save_window_position_to_config)
+        # 系统标题栏：避免 DefWindowProc 模态循环卡住滚动；缩放时用 Win32 定时器补帧
+        self._nc_caption_press = False
+        self._nc_caption_dragging = False
+        self._nc_caption_drag_offset = None  # type: Optional[QPoint]
+        self._nc_caption_press_global = None  # type: Optional[QPoint]
+        self._nc_scroll_timer_active = False
+        self._nc_scroll_timer_hwnd = 0
         
         # 连接信号到槽函数
         self.weather_image_update.connect(self._update_settings_weather_image)
@@ -272,7 +289,7 @@ class MainWindow(QMainWindow):
                     _data_source_snapshot(self.config),
                     (
                         (getattr(self.config.ws_config, "whews_token", "") or "").strip(),
-                        (getattr(self.config.ws_config, "whews_host", "") or "").strip(),
+                        (getattr(self.config.ws_config, "whews_endpoint_mode", "") or "").strip().lower(),
                         tuple(sorted((self.config.http_poll_intervals or {}).items())),
                     ),
                 )
@@ -445,6 +462,220 @@ class MainWindow(QMainWindow):
             logger.info(f"窗口外观已更新: borderless={borderless}, always_on_top={on_top}")
         except Exception as e:
             logger.error(f"应用窗口外观设置失败: {e}")
+
+    # Win32：标题栏/缩放模态循环相关消息（仅 Windows）
+    _WM_NCLBUTTONDOWN = 0x00A1
+    _WM_NCLBUTTONDBLCLK = 0x00A3
+    _WM_MOUSEMOVE = 0x0200
+    _WM_LBUTTONUP = 0x0202
+    _WM_ENTERSIZEMOVE = 0x0231
+    _WM_EXITSIZEMOVE = 0x0232
+    _WM_TIMER = 0x0113
+    _HTCAPTION = 2
+    _SM_CXDRAG = 68
+    _NC_SCROLL_TIMER_ID = 0x5343  # 'SC'
+
+    def _win_user32(self):
+        """懒加载 user32（非 Windows 返回 None）。"""
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+            return ctypes.windll.user32
+        except Exception:
+            return None
+
+    def _start_nc_scroll_timer(self, hwnd: int) -> None:
+        """在系统模态 Size/Move 循环内用 SetTimer 推进滚动（QTimer 此时不派发）。"""
+        user32 = self._win_user32()
+        if user32 is None or not hwnd:
+            return
+        if self._nc_scroll_timer_active:
+            return
+        interval = 16
+        try:
+            st = self.scrolling_text
+            if st is not None:
+                interval = max(8, int(getattr(st, "_timer_interval", 16) or 16))
+        except Exception:
+            pass
+        try:
+            user32.SetTimer(int(hwnd), self._NC_SCROLL_TIMER_ID, int(interval), None)
+            self._nc_scroll_timer_active = True
+            self._nc_scroll_timer_hwnd = int(hwnd)
+        except Exception as e:
+            logger.debug(f"启动 NC 滚动定时器失败（可忽略）: {e}")
+
+    def _stop_nc_scroll_timer(self) -> None:
+        """停止 Win32 NC 滚动补帧定时器。"""
+        if not self._nc_scroll_timer_active:
+            return
+        user32 = self._win_user32()
+        hwnd = self._nc_scroll_timer_hwnd
+        self._nc_scroll_timer_active = False
+        self._nc_scroll_timer_hwnd = 0
+        if user32 is None or not hwnd:
+            return
+        try:
+            user32.KillTimer(int(hwnd), self._NC_SCROLL_TIMER_ID)
+        except Exception:
+            pass
+
+    def _tick_scroll_during_nc_modal(self) -> None:
+        """模态循环内强制推进并同步重绘一帧。"""
+        st = getattr(self, "scrolling_text", None)
+        if st is None:
+            return
+        try:
+            st._scroll(force_immediate_paint=True)
+        except Exception:
+            pass
+
+    def _end_nc_caption_drag(self) -> None:
+        """结束自定义标题栏拖拽并释放捕获。"""
+        self._nc_caption_press = False
+        self._nc_caption_dragging = False
+        self._nc_caption_drag_offset = None
+        self._nc_caption_press_global = None
+        user32 = self._win_user32()
+        if user32 is not None:
+            try:
+                user32.ReleaseCapture()
+            except Exception:
+                pass
+
+    def nativeEvent(self, eventType, message):
+        """
+        Windows：拦截标题栏左键，避免 DefWindowProc 进入模态拖动检测导致滚动停约 1 秒；
+        边框缩放进入 SizeMove 模态时用 Win32 定时器继续滚字幕。
+        """
+        try:
+            if sys.platform == "win32" and eventType in (
+                b"windows_generic_MSG",
+                "windows_generic_MSG",
+            ):
+                handled = self._handle_windows_nc_message(message)
+                if handled is not None:
+                    return handled
+        except Exception as e:
+            logger.debug(f"nativeEvent NC 处理异常（可忽略）: {e}")
+        return super().nativeEvent(eventType, message)
+
+    def _handle_windows_nc_message(self, message):
+        """解析 Win32 MSG；已处理返回 (True, 0)，未处理返回 None。"""
+        import ctypes
+        from ctypes import wintypes
+
+        class MSG(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", wintypes.HWND),
+                ("message", wintypes.UINT),
+                ("wParam", wintypes.WPARAM),
+                ("lParam", wintypes.LPARAM),
+                ("time", wintypes.DWORD),
+                ("pt", wintypes.POINT),
+            ]
+
+        msg = MSG.from_address(int(message))
+        m = int(msg.message)
+        wp = int(msg.wParam)
+        hwnd = int(msg.hwnd)
+
+        # 边框缩放等仍会进系统 SizeMove 模态：用 Win32 定时器补帧（有/无边框均适用）
+        if m == self._WM_ENTERSIZEMOVE:
+            self._start_nc_scroll_timer(hwnd or int(self.winId()))
+            return None
+
+        if m == self._WM_EXITSIZEMOVE:
+            self._stop_nc_scroll_timer()
+            return None
+
+        if m == self._WM_TIMER and wp == self._NC_SCROLL_TIMER_ID:
+            self._tick_scroll_during_nc_modal()
+            return True, 0
+
+        # 无系统标题栏时不拦截拖动
+        if bool(getattr(self.config.gui_config, "borderless", False)):
+            return None
+
+        if m == self._WM_NCLBUTTONDBLCLK and wp == self._HTCAPTION:
+            try:
+                if self.isMaximized():
+                    self.showNormal()
+                else:
+                    self.showMaximized()
+            except Exception:
+                pass
+            return True, 0
+
+        if m == self._WM_NCLBUTTONDOWN and wp == self._HTCAPTION:
+            user32 = self._win_user32()
+            if user32 is None:
+                return None
+            try:
+                if not self.isActiveWindow():
+                    self.activateWindow()
+                    self.raise_()
+            except Exception:
+                pass
+            cursor = QCursor.pos()
+            self._nc_caption_press = True
+            self._nc_caption_dragging = False
+            self._nc_caption_press_global = QPoint(cursor)
+            self._nc_caption_drag_offset = cursor - self.frameGeometry().topLeft()
+            try:
+                user32.SetCapture(hwnd)
+            except Exception:
+                pass
+            return True, 0
+
+        if self._nc_caption_press and m in (self._WM_MOUSEMOVE, self._WM_LBUTTONUP):
+            user32 = self._win_user32()
+            pt = wintypes.POINT()
+            try:
+                if user32 is not None:
+                    user32.GetCursorPos(ctypes.byref(pt))
+                    cur = QPoint(int(pt.x), int(pt.y))
+                else:
+                    cur = QCursor.pos()
+            except Exception:
+                cur = QCursor.pos()
+
+            if m == self._WM_LBUTTONUP:
+                self._end_nc_caption_drag()
+                return True, 0
+
+            # MOUSEMOVE：超过系统拖拽阈值后再移动，避免单击误拖
+            press = self._nc_caption_press_global or cur
+            try:
+                threshold = 4
+                if user32 is not None:
+                    threshold = max(1, int(user32.GetSystemMetrics(self._SM_CXDRAG)))
+            except Exception:
+                threshold = 4
+            if not self._nc_caption_dragging:
+                if abs(cur.x() - press.x()) <= threshold and abs(cur.y() - press.y()) <= threshold:
+                    return True, 0
+                self._nc_caption_dragging = True
+                try:
+                    if self.isMaximized():
+                        self.showNormal()
+                        fg = self.frameGeometry()
+                        self._nc_caption_drag_offset = QPoint(
+                            max(8, fg.width() // 2),
+                            min(28, max(8, fg.height() // 3)),
+                        )
+                except Exception:
+                    pass
+            offset = self._nc_caption_drag_offset
+            if offset is not None:
+                try:
+                    self.move(cur - offset)
+                except Exception:
+                    pass
+            return True, 0
+
+        return None
 
     def mousePressEvent(self, event):
         """无边框模式下左键按下开始拖拽。"""
@@ -811,7 +1042,7 @@ class MainWindow(QMainWindow):
             # 附带鉴权相关字段，令牌/Key 变更也触发重载或热鉴权
             auth_part = (
                 (getattr(self.config.ws_config, "whews_token", "") or "").strip(),
-                (getattr(self.config.ws_config, "whews_host", "") or "").strip(),
+                (getattr(self.config.ws_config, "whews_endpoint_mode", "") or "").strip().lower(),
                 (getattr(self.config.ws_config, "whews_cea_app_id", "") or "").strip(),
                 (getattr(self.config.ws_config, "whews_cea_app_secret", "") or "").strip(),
                 (getattr(self.config.ws_config, "jian_login_token", "") or "").strip(),
@@ -846,7 +1077,7 @@ class MainWindow(QMainWindow):
             else:
                 logger.info("HTTP 数据源已按配置热重载")
 
-            # 连接范围变化后清理缓冲：主提供者二选一切换时整表清空，再由新源拉取
+            # 连接范围变化后清理缓冲：主提供者切换时整表清空，再由新源拉取
             prev_provider = getattr(self, "_active_data_provider", None)
             new_provider = self.config.get_active_data_provider()
             provider_switched = (
@@ -921,7 +1152,7 @@ class MainWindow(QMainWindow):
                 f"(速报={removed_report}, 预警={removed_warning})"
             )
             self._jian_snapshot_seen = False
-            self._report_order_ready = not self._should_wait_jian_order()
+            self._report_order_ready = not self._should_wait_main_snapshot_order()
             return
 
         def _should_remove(msg: MessageItem) -> bool:
@@ -1386,9 +1617,12 @@ class MainWindow(QMainWindow):
             logger.error(f"显示更新说明失败: {e}")
     
     def _open_settings(self):
-        """打开设置窗口（关闭后销毁以释放内存；再次打开按需重建）。"""
+        """打开设置窗口。
+
+        首次：只先建「外观」并立刻显示，其余 Tab 分帧补齐，避免卡住主字幕滚动。
+        之后：复用同一实例（关闭仅隐藏），再次打开几乎无卡顿。
+        """
         try:
-            from PyQt5.QtWidgets import QApplication
             from .settings_window import SettingsWindow, prefetch_settings_assets
 
             # 若用户在空闲预热完成前就打开，先把字体/文本引擎成本消化掉
@@ -1396,20 +1630,19 @@ class MainWindow(QMainWindow):
 
             first_create = self.settings_window is None
             if first_create:
-                # 先建外观页并立刻显示，再补齐其余 Tab，缩短「点了没反应」的空白期
                 self.settings_window = SettingsWindow(self, defer_secondary_tabs=True)
-                self.settings_window.setAttribute(Qt.WA_DeleteOnClose, True)
-                self.settings_window.destroyed.connect(self._on_settings_window_destroyed)
+                # 不 DeleteOnClose：关闭后保留实例，避免每次重建整棵控件树卡顿
+                self.settings_window.setAttribute(Qt.WA_DeleteOnClose, False)
                 self.settings_window.show()
                 self.settings_window.raise_()
                 self.settings_window.activateWindow()
-                QApplication.processEvents()
-                self.settings_window.complete_secondary_tabs()
+                self.settings_window.schedule_complete_secondary_tabs()
             else:
                 w = self.settings_window
                 if not getattr(w, "_secondary_tabs_ready", True):
-                    w.complete_secondary_tabs()
-                w._reload_controls_from_config()
+                    w.schedule_complete_secondary_tabs()
+                else:
+                    w._reload_controls_from_config()
                 w.show()
                 w.raise_()
                 w.activateWindow()
@@ -1417,9 +1650,8 @@ class MainWindow(QMainWindow):
             logger.error(f"打开设置窗口失败: {e}")
 
     def _on_settings_window_destroyed(self, *args):
-        """设置窗关闭销毁后清空引用，便于回收大块 Qt 控件树。"""
+        """兼容旧信号：设置窗若被销毁则清空引用。"""
         self.settings_window = None
-        # 设置窗释放后压缩工作集，避免关闭后 Working Set 长期偏高
         QTimer.singleShot(800, self._trim_working_set_idle)
     def _warning_display_segments(
         self, message: MessageItem
@@ -1935,11 +2167,22 @@ class MainWindow(QMainWindow):
         except Exception as e:
             logger.error(f"回落非空显示失败: {e}", exc_info=True)
 
-    def _should_wait_jian_order(self) -> bool:
-        """启用 Jian 且不是自定义文本时，等聚合快照入队后再按优先级开播。"""
+    def _should_wait_main_snapshot_order(self) -> bool:
+        """当前主源已启用且非自定义文本时，等其聚合快照入队后再按优先级开播。"""
         if getattr(self.config.message_config, "use_custom_text", False):
             return False
-        return bool(self.config.enabled_sources.get(JIAN_MASTER_KEY, False))
+        provider = self.config.get_active_data_provider()
+        if provider == DATA_PROVIDER_WHEWS:
+            return bool(self.config.enabled_sources.get(WHEWS_MASTER_KEY, False))
+        if provider == DATA_PROVIDER_JIAN:
+            return bool(self.config.enabled_sources.get(JIAN_MASTER_KEY, False))
+        if provider == DATA_PROVIDER_CAPQHT:
+            return bool(self.config.enabled_sources.get(CAPQHT_MASTER_KEY, False))
+        return False
+
+    def _should_wait_jian_order(self) -> bool:
+        """兼容旧调用名：等同于主源快照门控。"""
+        return self._should_wait_main_snapshot_order()
 
     def _hold_loading_until_order_ready(self) -> None:
         """顺序未就绪：继续滚动加载提示，不切到已入队的低优先级源。"""
@@ -1952,10 +2195,10 @@ class MainWindow(QMainWindow):
         self.current_display_type = "loading"
 
     def _maybe_open_report_order(self) -> None:
-        """Jian 快照消息已全部进入速报缓冲后，从优先级最高的一条开始轮播。"""
+        """主源快照消息已全部进入速报缓冲后，从优先级最高的一条开始轮播。"""
         if self._report_order_ready or not self._jian_snapshot_seen:
             return
-        if self._should_wait_jian_order() and self.message_queue.qsize() > 0:
+        if self._should_wait_main_snapshot_order() and self.message_queue.qsize() > 0:
             return
         self._report_order_ready = True
         logger.info("轮播顺序已就绪，从优先级最高的一条开始")
@@ -2066,6 +2309,49 @@ class MainWindow(QMainWindow):
             logger.error(f"更新滚动文本失败: {e}")
         finally:
             self._switching_to_report = False
+
+    def _prune_cancelled_warning_events(self) -> None:
+        """清理过期的已取消预警登记。"""
+        now = time.monotonic()
+        expired = [k for k, exp in self._cancelled_warning_events.items() if exp <= now]
+        for k in expired:
+            del self._cancelled_warning_events[k]
+
+    def _remember_cancelled_warning(self, event_id: str) -> None:
+        """登记取消事件，抑制同源融合通道后续续报再入队。"""
+        eid = str(event_id or "").strip()
+        if not eid:
+            return
+        self._prune_cancelled_warning_events()
+        try:
+            from utils.event_fusion import event_ids_match_for_fusion
+        except Exception:
+            event_ids_match_for_fusion = None  # type: ignore
+        # 合并已登记的等价 id，避免表膨胀
+        if event_ids_match_for_fusion is not None:
+            for k in list(self._cancelled_warning_events.keys()):
+                if event_ids_match_for_fusion(eid, k):
+                    del self._cancelled_warning_events[k]
+        self._cancelled_warning_events[eid] = (
+            time.monotonic() + float(self._cancelled_warning_ttl_sec)
+        )
+
+    def _is_warning_event_cancelled(self, event_id: str) -> bool:
+        """该 event_id（含跨源等价 id）是否仍在取消抑制窗内。"""
+        eid = str(event_id or "").strip()
+        if not eid:
+            return False
+        self._prune_cancelled_warning_events()
+        if eid in self._cancelled_warning_events:
+            return True
+        try:
+            from utils.event_fusion import event_ids_match_for_fusion
+        except Exception:
+            return False
+        for k in self._cancelled_warning_events:
+            if event_ids_match_for_fusion(eid, k):
+                return True
+        return False
 
     def _show_cancellation_notice(self, source_name: str, cancelled_message: Optional[MessageItem] = None):
         """
@@ -2223,6 +2509,9 @@ class MainWindow(QMainWindow):
         if parsed_data.get("whews") and provider != DATA_PROVIDER_WHEWS:
             logger.debug("已忽略消息：当前非 WeJet 提供者")
             return False
+        if parsed_data.get("capqht") and provider != DATA_PROVIDER_CAPQHT:
+            logger.debug("已忽略消息：当前非 CAPQHT 提供者")
+            return False
 
         # 烈度速报（Nowquake）：未勾选时丢弃
         if source_name == "cenc-ir" or st == "cenc-ir":
@@ -2263,6 +2552,14 @@ class MainWindow(QMainWindow):
                 return False
             if st and not jian_internal_enabled(self.config, st):
                 logger.debug(f"已忽略消息：Jian Project 子源「{st}」未启用或解析已关闭")
+                return False
+
+        if parsed_data.get("capqht"):
+            if not any_capqht_source_enabled(self.config):
+                logger.debug("已忽略消息：CAPQHT 源均未启用")
+                return False
+            if st and not capqht_internal_enabled(self.config, st):
+                logger.debug(f"已忽略消息：CAPQHT 子源「{st}」未启用或解析已关闭")
                 return False
 
         # 辅助源总开关（Wolfx / EQSC / P2PQuake / PancakesAPI）
@@ -2379,9 +2676,14 @@ class MainWindow(QMainWindow):
     def _process_message_received(self, source_name: str, parsed_data: Dict[str, Any]):
         """在主线程中处理数据源消息"""
         try:
-            if isinstance(parsed_data, dict) and parsed_data.get("_order_gate") == "jian_snapshot":
+            if isinstance(parsed_data, dict) and parsed_data.get("_order_gate") in (
+                "jian_snapshot",
+                "whews_snapshot",
+                "capqht_snapshot",
+            ):
                 self._jian_snapshot_seen = True
-                logger.info("Jian 聚合快照已下发，等待缓冲排空后按优先级开播")
+                gate = parsed_data.get("_order_gate")
+                logger.info(f"主源聚合快照已下发({gate})，等待缓冲排空后按优先级开播")
                 self._maybe_open_report_order()
                 return
             # 过期预警 / 批量状态补记：仅记「已解析」，不上屏
@@ -2416,9 +2718,16 @@ class MainWindow(QMainWindow):
                 event_id = str(parsed_data.get("event_id") or "").strip()
                 st_cancel = str(parsed_data.get("source_type") or "").strip()
                 if event_id:
+                    try:
+                        from utils.event_fusion import event_ids_match_for_fusion as _eid_match
+                    except Exception:
+                        def _eid_match(a: str, b: str) -> bool:
+                            return str(a or "") == str(b or "")
+
                     current_msg = self._current_displaying_message
                     current_msg_will_be_removed = bool(
-                        current_msg and current_msg.event_id == event_id
+                        current_msg
+                        and _eid_match(str(current_msg.event_id or ""), event_id)
                     )
 
                     with self.warning_buffer._lock:
@@ -2426,7 +2735,7 @@ class MainWindow(QMainWindow):
                         self.warning_buffer.buffer = [
                             msg
                             for msg in self.warning_buffer.buffer
-                            if msg.event_id != event_id
+                            if not _eid_match(str(msg.event_id or ""), event_id)
                         ]
                         removed_count = original_size - len(self.warning_buffer.buffer)
                         if removed_count > 0:
@@ -2441,6 +2750,10 @@ class MainWindow(QMainWindow):
                             )
                         if self.warning_buffer.current_index >= len(self.warning_buffer.buffer):
                             self.warning_buffer.current_index = 0
+
+                    # 仅在实际撤掉缓冲/当前屏后登记，避免空取消误杀他源尚未到达的首报
+                    if removed_count > 0 or current_msg_will_be_removed:
+                        self._remember_cancelled_warning(event_id)
 
                     if current_msg_will_be_removed:
                         logger.info(
@@ -2475,6 +2788,13 @@ class MainWindow(QMainWindow):
 
             # 对于预警消息，先检查是否过期，避免将过期消息误报为格式化失败
             if message_type == 'warning':
+                eid_live = str(parsed_data.get("event_id") or "").strip()
+                if eid_live and self._is_warning_event_cancelled(eid_live):
+                    logger.debug(
+                        f"已忽略已取消事件的后续预警: source={source_name}, "
+                        f"source_type={parsed_data.get('source_type')}, event_id={eid_live}"
+                    )
+                    return
                 logger.info(f"收到预警消息: source={source_name}, place_name={parsed_data.get('place_name')}, magnitude={parsed_data.get('magnitude')}, source_type={parsed_data.get('source_type')}")
                 # 入口侧统一按发震时间窗口过滤预警：
                 # - 全局默认窗口：warning_shock_validity_seconds
@@ -2580,7 +2900,7 @@ class MainWindow(QMainWindow):
             )
             pd_store = None
             if isinstance(parsed_data, dict):
-                # 始终保留提供者溯源字段，供主源二选一热切换时清理缓冲、拦截窜数据
+                # 始终保留提供者溯源字段，供主源切换时清理缓冲、拦截窜数据
                 pd_store = {
                     k: parsed_data[k]
                     for k in _MSG_PROVENANCE_KEYS
@@ -2620,6 +2940,14 @@ class MainWindow(QMainWindow):
                     ):
                         if _k in parsed_data and parsed_data.get(_k) not in (None, ""):
                             pd_store[_k] = parsed_data.get(_k)
+                # 速报跨源融合：必须保留发震时空/震级等，否则 CAPQHT 与 Wolfx 等同机构通道会双播
+                if message_type == "report":
+                    pd_store = dict(pd_store or {})
+                    for k in _MSG_FUSION_KEYS:
+                        if k in parsed_data and parsed_data.get(k) not in (None, ""):
+                            pd_store[k] = parsed_data[k]
+            # 预警有效期与速报跨源融合都依赖发震时间（勿再对速报置空）
+            shock_time_store = str(shock_time or "").strip() or None
             msg_item = MessageItem(
                 text=message,
                 color=color,
@@ -2630,7 +2958,7 @@ class MainWindow(QMainWindow):
                 fallback_image_path=fallback_image_path if message_type == 'weather' else None,
                 image_after_text=image_after_text,
                 event_id=event_id,
-                shock_time=shock_time if message_type == 'warning' else None,  # 只保存预警消息的发震时间
+                shock_time=shock_time_store,
                 parsed_data=pd_store,
             )
             
@@ -3169,6 +3497,11 @@ class MainWindow(QMainWindow):
             self.running = False
             self._resize_save_timer.stop()
             self._move_save_timer.stop()
+            try:
+                self._end_nc_caption_drag()
+                self._stop_nc_scroll_timer()
+            except Exception:
+                pass
             self._persist_window_geometry_to_config()
             try:
                 self.config.remove_config_callback(self._on_config_changed)
@@ -3321,6 +3654,14 @@ class MainWindow(QMainWindow):
                 j_flag = jian_parse_flag_for_internal(fs_st)
                 if j_flag:
                     keys.append(j_flag)
+            except Exception:
+                pass
+        elif pd.get("capqht") and fs_st and not fs_st.startswith("wolfx_"):
+            try:
+                from config import capqht_parse_flag_for_internal
+                c_flag = capqht_parse_flag_for_internal(fs_st)
+                if c_flag:
+                    keys.append(c_flag)
             except Exception:
                 pass
         if st == "jian_typhoon" or sn_low == "jian_typhoon":

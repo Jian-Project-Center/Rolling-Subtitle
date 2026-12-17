@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-WeJet（WHEWS：api.2v8.cn / 备用 api.beecld.com）数据源适配器。
+WeJet（WHEWS：主站 api.beecld.com / 备用 api.2v8.cn）数据源适配器。
 
 帧格式：{"Data": {...}, "md5": "...", "source": "cenc"}
 聚合 /ws/all 首连为 JSON 数组，之后为单对象；心跳 type=heartbeat。
@@ -59,11 +59,12 @@ def _is_whews_cea_source(short: str) -> bool:
     s = (short or "").strip().lower().replace("_", "-")
     return s in ("cea", "cea-pr", "cea_pr", "cea_all") or s.startswith("cea-")
 
-# 省级地震局情报（api.beecld.com：仅北京 / 云南 / 宁夏；福建/四川/陕西/湖北已下架）
+# 省级地震局情报（api.beecld.com：北京 / 云南 / 宁夏 / 福建）
 WHEWS_PROVINCIAL_SOURCES = (
     "beijing",
     "yunnan",
     "ningxia",
+    "fujian",
 )
 
 # WHEWS source 短名 → 内部 source_type（与展示层一致）
@@ -92,26 +93,16 @@ WHEWS_SOURCE_TO_INTERNAL = {
     "ingv": "ingv",
     "mmd": "mmd",
     "phivolcs": "phivolcs",
-    "sgc": "sgc",
     "ga": "ga",
-    "cenais": "cenais",
     "gsras": "gsras",
-    "bgs": "bgs",
     "ipma": "ipma",
-    "ssn": "ssn",
     "afad": "afad",
-    "sed": "sed",
     "noa": "noa",
-    "scsn": "scsn",
-    "iag": "iag",
-    "igp": "igp",
     "nepal": "nepal",
-    "typhoon": "whews_typhoon",
     "tsunami": "tsunami",
     "ntwc": "ntwc",
     "ptwc": "ptwc",
     "incois": "incois",
-    "cat_tsunami": "cat_tsunami",
     "cwa_tsunami": "cwa_tsunami",
     "jma_tsunami": "jma_tsunami",
     "weatheralarm": "weatheralarm",
@@ -126,7 +117,6 @@ WHEWS_SOURCE_TO_INTERNAL = {
     "funvisis": "funvisis",
     "cheji": "cheji",
     "nea": "nea",
-    "jma_okiai": "jma_okiai",
 }
 for _prov in WHEWS_PROVINCIAL_SOURCES:
     WHEWS_SOURCE_TO_INTERNAL[_prov] = _prov
@@ -184,26 +174,16 @@ WHEWS_SOURCE_FLAG_FIELD = {
     "ingv": "whews_parse_ingv",
     "mmd": "whews_parse_mmd",
     "phivolcs": "whews_parse_phivolcs",
-    "sgc": "whews_parse_sgc",
     "ga": "whews_parse_ga",
-    "cenais": "whews_parse_cenais",
     "gsras": "whews_parse_gsras",
-    "bgs": "whews_parse_bgs",
     "ipma": "whews_parse_ipma",
-    "ssn": "whews_parse_ssn",
     "afad": "whews_parse_afad",
-    "sed": "whews_parse_sed",
     "noa": "whews_parse_noa",
-    "scsn": "whews_parse_scsn",
-    "iag": "whews_parse_iag",
-    "igp": "whews_parse_igp",
     "nepal": "whews_parse_nepal",
-    "whews_typhoon": "whews_parse_typhoon",
     "tsunami": "whews_parse_tsunami",
     "ntwc": "whews_parse_ntwc",
     "ptwc": "whews_parse_ptwc",
     "incois": "whews_parse_incois",
-    "cat_tsunami": "whews_parse_cat_tsunami",
     "cwa_tsunami": "whews_parse_cwa_tsunami",
     "jma_tsunami": "whews_parse_jma_tsunami",
     "weatheralarm": "whews_parse_weatheralarm",
@@ -218,7 +198,6 @@ WHEWS_SOURCE_FLAG_FIELD = {
     "funvisis": "whews_parse_funvisis",
     "cheji": "whews_parse_cheji",
     "nea": "whews_parse_nea",
-    "jma_okiai": "whews_parse_jma_okiai",
 }
 for _prov in WHEWS_PROVINCIAL_SOURCES:
     WHEWS_SOURCE_FLAG_FIELD[_prov] = f"whews_parse_{_prov}"
@@ -228,7 +207,18 @@ WHEWS_WARNING_INTERNAL = frozenset(
 )
 WHEWS_CMT_INTERNAL = frozenset({"cmt_usgs", "cmt_emsc", "cmt_cenc", "cmt_ingv", "cmt_gfz"})
 WHEWS_FLAT_TSUNAMI_INTERNAL = frozenset(
-    {"ntwc", "ptwc", "incois", "cat_tsunami", "cwa_tsunami"}
+    {"ntwc", "ptwc", "incois", "cwa_tsunami"}
+)
+# 官方 /ws/all 不含这些专用端点（见文档「聚合推送」）；需单独冷启动补拉
+WHEWS_DEDICATED_BOOTSTRAP_PATHS: tuple[str, ...] = (
+    "cmt_usgs",
+    "cmt_emsc",
+    "cmt_cenc",
+    "cmt_ingv",
+    "cmt_gfz",
+    "cenc_int",
+    "cheji",
+    "nea",
 )
 
 # 发震时间为 UTC+9（JST/KST）的预警源
@@ -617,8 +607,6 @@ class WhewsAdapter(BaseAdapter):
         description = str(data.get("description") or "").strip()
         if description:
             description = re.sub(r"\s+", " ", description.replace("\n", " ")).strip()
-        if len(description) > 120:
-            description = description[:117].rstrip() + "..."
 
         return {
             "type": "weather",
@@ -1000,8 +988,8 @@ class WhewsAdapter(BaseAdapter):
             return self._parse_cenc_int(data_obj)
         if internal == "cheji":
             return self._parse_cheji(data_obj)
-        if internal == "jma_okiai":
-            return self._parse_jma_okiai(data_obj)
+        if internal == "nea":
+            return self._parse_nea(data_obj)
         if internal in WHEWS_WARNING_INTERNAL:
             return self._parse_warning(data_obj, internal)
         return self._parse_report(data_obj, internal)
@@ -1402,47 +1390,78 @@ class WhewsAdapter(BaseAdapter):
             "is_hazard": True,
         }
 
-    def _parse_jma_okiai(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """JMA 冲合海啸观测（/ws/jma_okiai）。"""
+    def _parse_nea(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """新加坡 NEA / 近地小行星（/ws/nea）；Data 为汇总对象含 items 列表。"""
         if not isinstance(data, dict):
             return None
-        place = str(
-            data.get("placeName")
-            or data.get("pointName")
-            or data.get("stationName")
-            or data.get("title")
+        items = data.get("items")
+        chosen: Optional[Dict[str, Any]] = None
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict) and it.get("impactRisk") is True:
+                    chosen = it
+                    break
+            if chosen is None:
+                for it in items:
+                    if isinstance(it, dict):
+                        chosen = it
+                        break
+        if chosen is None:
+            # 兼容单条形态
+            if data.get("name") or data.get("flybyTime"):
+                chosen = data
+            else:
+                return None
+        name = str(chosen.get("name") or chosen.get("designation") or "").strip() or "近地小行星"
+        flyby = str(
+            chosen.get("flybyTime")
+            or chosen.get("flybyTimeUtc")
+            or data.get("updateTime")
             or ""
         ).strip()
-        shock_time = str(
-            data.get("shockTime")
-            or data.get("observeTime")
-            or data.get("originTime")
-            or data.get("createTime")
-            or ""
-        ).strip()
-        if not place and not shock_time:
-            return None
-        if shock_time:
-            shock_time = timezone_utils.jst_to_display(shock_time)
-        height = data.get("height") or data.get("maxHeight") or data.get("waveHeight")
-        place_disp = place
-        if height is not None and str(height).strip():
-            place_disp = f"{place} 观测浪高{height}" if place else f"观测浪高{height}"
-        return {
+        dist_km = chosen.get("missDistanceKm")
+        place = name
+        try:
+            if dist_km is not None and float(dist_km) > 0:
+                place = f"{name} 近地飞越（约 {float(dist_km):.0f} km）"
+        except (TypeError, ValueError):
+            place = f"{name} 近地飞越"
+        if flyby:
+            try:
+                flyby = (
+                    timezone_utils.flexible_time_to_display(flyby)
+                    if hasattr(timezone_utils, "flexible_time_to_display")
+                    else timezone_utils.cst_to_display(flyby)
+                )
+            except Exception:
+                pass
+        risk_n = data.get("impactRiskCount")
+        event_id = str(
+            chosen.get("id")
+            or data.get("id")
+            or f"nea:{name}:{flyby}"
+        )
+        result: Dict[str, Any] = {
             "type": "report",
-            "is_tsunami": True,
-            "source_type": "jma_okiai",
-            "place_name": place_disp,
-            "shock_time": shock_time,
+            "source_type": "nea",
+            "place_name": place,
+            "shock_time": flyby,
             "magnitude": 0,
-            "latitude": _safe_float(data.get("latitude", 0)),
-            "longitude": _safe_float(data.get("longitude", 0)),
+            "latitude": 0,
+            "longitude": 0,
             "depth": 0,
-            "organization": _get_organization_name("jma_okiai"),
-            "event_id": str(data.get("id") or data.get("eventId") or f"jma_okiai:{shock_time}:{place}"),
+            "organization": _get_organization_name("nea"),
+            "event_id": event_id,
             "raw_data": data,
             "whews": True,
+            "is_nea": True,
         }
+        if risk_n is not None:
+            try:
+                result["nea_impact_risk_count"] = int(risk_n)
+            except (TypeError, ValueError):
+                pass
+        return result
 
     def parse(self, raw_data: Any) -> Optional[Dict[str, Any]]:
         """解析单条消息；若为数组则返回第一条有效数据（完整列表走 parse_all_sources）。"""

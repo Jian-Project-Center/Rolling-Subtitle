@@ -1,14 +1,25 @@
 {
-  "latest_version": "2.10.0",
-  "notes": "v2.10.0：1、EQSC 实时通道改为 WebSocket；2、新增跨源同事件融合，同机构通道合并为单槽展示；3、加固跨源去重，减少同事件双报；4、彻底下线FAN Studio Seismic Network（FSSN）；5、删除 PancakesAPI 已下线子源；6、删除部分死代码，精简代码库",
+  "latest_version": "2.11.0",
+  "notes": [
+    "v2.11.0：",
+    "1、新增 CAPQHT API",
+    "2、WeJet 取消鉴权并支持主/备切换",
+    "3、Wolfx 新增海啸与南海海槽情报",
+    "4、EQSC 适配 /v1 与 authenticate",
+    "5、Jian Project删除已下架数据源",
+    "6、配置迁移与清理",
+    "7、NowQuake 烈度速报更新",
+    "8、去掉速报最低震级与关注区域过滤",
+    "9、修复一直停在加载提示"
+  ],
   "installer": {
-    "url": "https://gitee.com/jian0786/Rolling-Subtitle/releases/download/v2.10.0/Setup_Rolling_Subtitle.exe",
-    "sha256": "af31f83c314708f52fdbb2ea4707f5c8a619b9720ba451372711579788e8f485",
+    "url": "https://gitee.com/jian0786/Rolling-Subtitle/releases/download/v2.11.0/Setup_Rolling_Subtitle.exe",
+    "sha256": "6d67a88ba721609103fefd7f88e3221cfd3d21ea9c83c8cc183ef54f48cd3a15",
     "user_interface": "progress"
   },
   "zip": {
-    "url": "https://gitee.com/jian0786/Rolling-Subtitle/releases/download/v2.10.0/Rolling_Subtitle_Portable_v2.10.0.zip",
-    "sha256": "1105371c492dcae841bf61b35eafe33f434ef851ce48a7f71be7be06d1032641"
+    "url": "https://gitee.com/jian0786/Rolling-Subtitle/releases/download/v2.11.0/Rolling_Subtitle_Portable_v2.11.0.zip",
+    "sha256": "c1a04cce8bba86c5deb34e237417b1415a6456ff3c2cfe51b52a804b43678a8d"
   },
   "min_supported_version": "2.0.0",
   "channel": "stable",

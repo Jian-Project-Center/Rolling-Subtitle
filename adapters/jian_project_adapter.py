@@ -55,13 +55,12 @@ def _normalize_short(value: Any) -> str:
 
 
 def _clean_text(value: Any, *, max_len: int = 0) -> str:
+    """清洗空白；max_len 仅兼容旧调用，不再截断。"""
+    _ = max_len
     text = str(value or "").strip()
     if not text:
         return ""
-    text = re.sub(r"\s+", " ", text.replace("\n", " ")).strip()
-    if max_len > 0 and len(text) > max_len:
-        return text[: max_len - 3].rstrip() + "..."
-    return text
+    return re.sub(r"\s+", " ", text.replace("\n", " ")).strip()
 
 
 def _resolve_internal(short: str) -> Optional[str]:
@@ -439,9 +438,7 @@ class JianProjectAdapter(BaseAdapter):
                         if t and not result.get("warn_area_type"):
                             result["warn_area_type"] = t
                 if names:
-                    result["warning_areas"] = "、".join(names[:12])
-                    if len(names) > 12:
-                        result["warning_areas"] += "等"
+                    result["warning_areas"] = "、".join(names)
         return result
 
     def _parse_report(self, data: Dict[str, Any], internal: str) -> Optional[Dict[str, Any]]:
@@ -507,7 +504,7 @@ class JianProjectAdapter(BaseAdapter):
             event_id = f"{headline}_{data.get('originTime') or ''}"
         display_title = _format_weather_display(headline or title)
         shock_time = _parse_origin_time(data, source_type="weatheralarm")
-        description = _clean_text(data.get("description"), max_len=120)
+        description = _clean_text(data.get("description"))
         if not display_title and not shock_time:
             return None
         return {
@@ -544,8 +541,8 @@ class JianProjectAdapter(BaseAdapter):
         elif not place and title and "·" in title:
             place = title.split("·", 1)[-1].strip() or place
         headline = _clean_text(data.get("headline"))
-        description = _clean_text(data.get("description"), max_len=220)
-        area = _clean_text(data.get("area"), max_len=200)
+        description = _clean_text(data.get("description"))
+        area = _clean_text(data.get("area"))
         if not shock_time and not title and not place and not description:
             return None
 
@@ -606,8 +603,7 @@ class JianProjectAdapter(BaseAdapter):
         volcano = _clean_text(data.get("title") or data.get("volcanoName"))
         headline = _clean_text(data.get("headline"))
         description = _clean_text(
-            data.get("description") or data.get("observation") or headline,
-            max_len=200,
+            data.get("description") or data.get("observation") or headline
         )
         shock_time = _parse_origin_time(data, source_type=internal)
         if not volcano and not headline and not description:

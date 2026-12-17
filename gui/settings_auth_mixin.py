@@ -214,7 +214,7 @@ class SettingsAuthMixin:
             )
             return
         self._set_whews_cea_auth_status_text(
-            "CEA 内置鉴权就绪；连接 WeJet 后自动走国内站 /ws/cea_all", "#666666"
+            "CEA 已就绪", "#666666"
         )
 
     def _sync_whews_cea_auth_status_label(self, force: bool = False) -> None:

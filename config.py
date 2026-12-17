@@ -16,17 +16,103 @@ from utils.logger import get_logger
 
 logger = get_logger()
 
-# WeJet（WHEWS）：国内为主 api.2v8.cn，国外为辅 api.beecld.com（仅 WAuth；CEA 走 /ws/all，无二次 App 鉴权）
-WHEWS_HOST_PRIMARY = "api.2v8.cn"
-WHEWS_HOST_BACKUP = "api.beecld.com"
+# WeJet（WHEWS）：主服务器 api.beecld.com，备服务器 api.2v8.cn（公开接入无需鉴权）
+WHEWS_HOST_PRIMARY = "api.beecld.com"
+WHEWS_HOST_BACKUP = "api.2v8.cn"
 WHEWS_HOSTS = (WHEWS_HOST_PRIMARY, WHEWS_HOST_BACKUP)
 WHEWS_DOMAIN = WHEWS_HOST_PRIMARY  # 兼容旧引用：默认主机域名
-WHEWS_CEA_APPLY_URL = "https://api.2v8.cn/apply"  # 历史申请页（已不再需要 App 二次鉴权）
+WHEWS_CEA_APPLY_URL = "https://api.beecld.com/apply"  # 历史申请页（已不再需要 App 二次鉴权）
+WHEWS_ENDPOINT_MODE_AUTO = "auto"
+WHEWS_ENDPOINT_MODE_PRIMARY = "primary"
+WHEWS_ENDPOINT_MODE_BACKUP = "backup"
+# 主机主备 schema：1=旧主站 api.2v8.cn；2=主站 api.beecld.com（加载时一次性迁移）
+WHEWS_HOST_SCHEMA = 2
+_WHEWS_LEGACY_PRIMARY_HOST = "api.2v8.cn"
+
+# auto 运行时当前主机（进程内；自动切换会改写）
+_whews_active_host = WHEWS_HOST_PRIMARY
+_whews_fail_streak = 0
+
+
+def normalize_whews_endpoint_mode(value: Any) -> str:
+    """规范化 WeJet 服务器选择：auto / primary / backup。"""
+    v = str(value or "").strip().lower()
+    if v in ("primary", "main", "master"):
+        return WHEWS_ENDPOINT_MODE_PRIMARY
+    if v in ("backup", "bak", "secondary"):
+        return WHEWS_ENDPOINT_MODE_BACKUP
+    return WHEWS_ENDPOINT_MODE_AUTO
+
+
+def whews_active_host(mode: Any = None) -> str:
+    """按模式返回当前应连的 WeJet 主机。"""
+    global _whews_active_host
+    m = normalize_whews_endpoint_mode(mode)
+    if m == WHEWS_ENDPOINT_MODE_PRIMARY:
+        return WHEWS_HOST_PRIMARY
+    if m == WHEWS_ENDPOINT_MODE_BACKUP:
+        return WHEWS_HOST_BACKUP
+    return _whews_active_host if _whews_active_host in WHEWS_HOSTS else WHEWS_HOST_PRIMARY
+
+
+def set_whews_endpoint_mode(mode: Any) -> None:
+    """应用设置中的 WeJet 入口模式（热切换时调用）。
+
+    auto 不重置失败计数与当前主机，避免每次重连把自动切换计数清零。
+    """
+    global _whews_active_host, _whews_fail_streak
+    m = normalize_whews_endpoint_mode(mode)
+    if m == WHEWS_ENDPOINT_MODE_PRIMARY:
+        _whews_fail_streak = 0
+        _whews_active_host = WHEWS_HOST_PRIMARY
+    elif m == WHEWS_ENDPOINT_MODE_BACKUP:
+        _whews_fail_streak = 0
+        _whews_active_host = WHEWS_HOST_BACKUP
+
+
+def note_whews_connect_result(ok: bool, mode: Any = None) -> None:
+    """连接结果反馈；仅 auto 连续失败时主↔备翻转。"""
+    global _whews_active_host, _whews_fail_streak
+    m = normalize_whews_endpoint_mode(mode)
+    if m != WHEWS_ENDPOINT_MODE_AUTO:
+        if ok:
+            _whews_fail_streak = 0
+        return
+    if ok:
+        _whews_fail_streak = 0
+        return
+    _whews_fail_streak += 1
+    if _whews_fail_streak < 3:
+        return
+    _whews_fail_streak = 0
+    _whews_active_host = (
+        WHEWS_HOST_BACKUP
+        if _whews_active_host == WHEWS_HOST_PRIMARY
+        else WHEWS_HOST_PRIMARY
+    )
+
+
+def rewrite_whews_api_url(url: str, host: Any = None) -> str:
+    """把已知 WeJet 主机改写成目标主机。"""
+    u = (url or "").strip()
+    if not u:
+        return u
+    target = normalize_whews_host(host) if host else WHEWS_HOST_PRIMARY
+    low = u.lower()
+    for h in WHEWS_HOSTS:
+        if h in low:
+            idx = low.find(h)
+            return u[:idx] + target + u[idx + len(h) :]
+    return u
+
+
 DATA_PROVIDER_WHEWS = "whews"
 DATA_PROVIDER_JIAN = "jian"
+DATA_PROVIDER_CAPQHT = "capqht"
 DATA_PROVIDERS = (
     DATA_PROVIDER_WHEWS,
     DATA_PROVIDER_JIAN,
+    DATA_PROVIDER_CAPQHT,
 )
 WHEWS_MASTER_KEY = "whews://all"  # 稳定持久化键（勿用带 token 的完整 URL）
 
@@ -43,16 +129,10 @@ def normalize_whews_host(value: Any) -> str:
 
 
 def whews_ws_url(path: str, host: Any = None, token: str = "") -> str:
-    """构建无界科技 WebSocket URL；beecld 可在 URL 携带 token，亦支持建连后首帧鉴权。"""
-    import urllib.parse
-
+    """构建无界科技 WebSocket URL（公开接入，不再附加 token）。"""
+    _ = token  # 兼容旧调用签名
     h = normalize_whews_host(host)
-    base = f"wss://{h}/ws/{path.lstrip('/')}"
-    tok = (token or "").strip()
-    if tok:
-        sep = "&" if "?" in base else "?"
-        return f"{base}{sep}token={urllib.parse.quote(tok, safe='')}"
-    return base
+    return f"wss://{h}/ws/{path.lstrip('/')}"
 
 
 def is_whews_url(url: str) -> bool:
@@ -146,6 +226,8 @@ def normalize_data_provider(value: Any) -> str:
     v = str(value or "").strip().lower()
     if v in ("jianproject", "jian_project", "sismotide"):
         return DATA_PROVIDER_JIAN
+    if v in ("capqht", "capquake", "cap-quake", "cap_quake"):
+        return DATA_PROVIDER_CAPQHT
     if v in DATA_PROVIDERS:
         return v
     return DATA_PROVIDER_JIAN
@@ -165,7 +247,7 @@ def is_whews_all_enabled(enabled_sources: Dict[str, Any]) -> bool:
 
 # 兼容旧代码：默认指向主站
 WHEWS_ALL_URL = whews_ws_url("all", WHEWS_HOST_PRIMARY)
-WHEWS_CEA_ALL_URL = whews_ws_url("cea_all", WHEWS_HOST_BACKUP)
+WHEWS_CEA_ALL_URL = whews_ws_url("cea_all", WHEWS_HOST_PRIMARY)
 WHEWS_CENC_URL = whews_ws_url("cenc", WHEWS_HOST_PRIMARY)
 WHEWS_WS_URLS: List[str] = all_whews_ws_urls()
 
@@ -175,8 +257,13 @@ P2PQUAKE_WSS_URL = "wss://api.p2pquake.net/v2/ws"  # P2PQuake 地震情报 WSS �
 P2PQUAKE_HISTORY_AGGREGATE_URL = (
     "https://api.p2pquake.net/v2/history?codes=551&codes=552&limit=10"
 )
-WOLFX_ALL_EEW_URL = "wss://ws-api.wolfx.jp/all_eew"  # Wolfx 聚合（EEW + 列表速报；不含 CWA）
-WOLFX_CWA_EEW_URL = "wss://ws-api.wolfx.jp/cwa_eew"  # Wolfx CWA 单独通道
+WOLFX_ALL_EEW_URL = "wss://ws-api.wolfx.jp/all_eew"  # Wolfx 聚合（除 CWA 外均走此口）
+WOLFX_CWA_EEW_URL = "wss://ws-api.wolfx.jp/cwa_eew"  # Wolfx CWA 单独通道（保险独立建连）
+# 实际允许建连的 Wolfx 端点：仅 all_eew + cwa_eew
+WOLFX_CONNECTABLE_URLS: Tuple[str, ...] = (
+    WOLFX_ALL_EEW_URL,
+    WOLFX_CWA_EEW_URL,
+)
 # 以下为设置项逻辑键（非独立建连）：勾选后经 all_eew 查询/解析对应列表速报
 WOLFX_CENC_EQLIST_URL = "wss://ws-api.wolfx.jp/cenc_eqlist"  # Wolfx 中国地震台网地震信息（经 all_eew）
 WOLFX_JMA_EQLIST_URL = "wss://ws-api.wolfx.jp/jma_eqlist"  # Wolfx JMA 地震情報（经 all_eew）
@@ -223,10 +310,45 @@ def enforce_weather_source_mutex(message_config: Any, prefer: str = "") -> str:
     return keep
 
 
+def sync_weather_source_to_provider(message_config: Any, provider: Any) -> str:
+    """
+    主数据源切换时迁移气象预警勾选：
+    若原先任一主源气象已开启，则改开当前主源气象并关闭另一侧；
+    原先都未开则保持关闭。返回当前启用的气象源键（jian / whews / ''）。
+    CAPQHT 无中央台气象源：切到 CAPQHT 时关闭两侧气象勾选。
+    """
+    provider = normalize_data_provider(provider)
+    jian_flag = WEATHER_SOURCE_FLAGS["jian"]
+    whews_flag = WEATHER_SOURCE_FLAGS["whews"]
+    any_on = bool(getattr(message_config, jian_flag, False)) or bool(
+        getattr(message_config, whews_flag, False)
+    )
+    if provider == DATA_PROVIDER_CAPQHT:
+        if hasattr(message_config, jian_flag):
+            setattr(message_config, jian_flag, False)
+        if hasattr(message_config, whews_flag):
+            setattr(message_config, whews_flag, False)
+        return ""
+    if not any_on:
+        return ""
+    if provider == DATA_PROVIDER_WHEWS:
+        if hasattr(message_config, whews_flag):
+            setattr(message_config, whews_flag, True)
+        if hasattr(message_config, jian_flag):
+            setattr(message_config, jian_flag, False)
+        return "whews"
+    if hasattr(message_config, jian_flag):
+        setattr(message_config, jian_flag, True)
+    if hasattr(message_config, whews_flag):
+        setattr(message_config, whews_flag, False)
+    return "jian"
+
+
 # 主数据源 JMA 地震情报（不含 EEW）与 P2PQuake 551 互斥
 MAIN_JMA_REPORT_PARSE_FLAGS: Tuple[str, ...] = (
     "jian_parse_jma",   # Jian Project /jma → jma_eq
     "whews_parse_jma",  # WeJet /ws/jma → jma_eq
+    "capqht_parse_jma_report",  # CAPQHT jma_report → jma_eq
 )
 P2P_JMA_REPORT_PARSE_FLAG = "p2pquake_parse_551"
 
@@ -325,7 +447,7 @@ def is_ws_url_enabled(config: "Config", url: str) -> bool:
 
 # EQSC（equake.top）全局辅助数据源：WebSocket 实时通道
 # 登录密钥在 https://equake.top/auth 申请；软件内自动换取 AccessToken 后 WS 鉴权
-EQSC_WS_URL = "wss://equake.top/"
+EQSC_WS_URL = "wss://equake.top/v1"
 
 # Jian Project（主数据源之一，WebSocket 聚合）
 JIAN_API_HOST_PRIMARY = "api.sismotide.top"
@@ -461,7 +583,6 @@ JIAN_SUB_SOURCE_SPECS: List[Tuple[str, str]] = [
     ("cwa-tsunami", "台湾中央气象署海啸资讯"),
     ("jma-tsunami", "日本气象厅津波警报"),
     ("jma-volcano", "日本气象厅火山情报"),
-    ("usgs-volcano", "USGS 火山警戒"),
     ("usgs-tsunami", "NOAA/USGS 海啸预警"),
     # 国内速报
     ("cenc", "CENC 中国地震台网中心"),
@@ -485,24 +606,7 @@ JIAN_SUB_SOURCE_SPECS: List[Tuple[str, str]] = [
     ("ingv", "INGV 意大利国家地球物理与火山学研究所"),
     ("usp", "USP 巴西圣保罗大学"),
     ("afad", "AFAD 土耳其灾害应急管理局"),
-    ("ipma", "IPMA 葡萄牙气象局"),
-    ("noa", "NOA 希腊国家天文台"),
-    ("sed", "SED 瑞士地震服务中心"),
-    ("scsn", "SCSN 南加州地震数据中心"),
-    ("ipgp", "IPGP 巴黎地球物理研究所"),
-    ("infp", "INFP 罗马尼亚国家地球物理研究所"),
-    ("isc", "ISC 国际地震中心"),
-    ("knmi", "KNMI 荷兰皇家气象研究所"),
-    ("ncedc", "NCEDC 北加州地震数据中心"),
-    ("lmu", "LMU 慕尼黑大学地震服务"),
-    ("koeri", "KOERI 土耳其坎迪利天文台"),
-    ("gsras", "GSRAS 俄罗斯地球物理局"),
-    ("csn", "CSN 智利国家地震中心"),
-    ("phivolcs", "PHIVOLCS 菲律宾火山与地震研究所"),
-    ("ssn", "SSN 墨西哥国家地震服务"),
     ("ga", "GA 澳大利亚地质局"),
-    ("igepn", "IGEPN 厄瓜多尔地球物理研究所"),
-    ("peru", "IGP 秘鲁地球物理研究所"),
 ]
 
 # 短名 → 内部 source_type（与适配器 / 轮播优先级键一致）
@@ -516,7 +620,6 @@ _JIAN_SHORT_TO_INTERNAL_SPECIAL: Dict[str, str] = {
     "jma-tsunami": "jma_tsunami",
     "usgs-tsunami": "usgs_tsunami",
     "jma-volcano": "jma_volcano",
-    "usgs-volcano": "usgs_volcano",
 }
 
 
@@ -553,7 +656,6 @@ JIAN_HAZARD_INTERNALS = frozenset(
         "jma_tsunami",
         "usgs_tsunami",
         "jma_volcano",
-        "usgs_volcano",
     }
 )
 
@@ -659,10 +761,134 @@ def any_jian_source_enabled(config: "Config") -> bool:
         return False
     return _any_jian_parse_flag_enabled(config)
 
+# CAPQHT / CapQuake（主数据源之一，公开 WebSocket 聚合）
+# 文档: https://api.capquake.top/docs/
+CAPQHT_API_HOST = "api.capquake.top"
+CAPQHT_WS_ALL_URL = f"wss://{CAPQHT_API_HOST}/v3/ws/all"
+CAPQHT_HTTP_ALL_URL = f"https://{CAPQHT_API_HOST}/v3/all"
+CAPQHT_LOGICAL_PREFIX = "capqht://"
+CAPQHT_MASTER_KEY = f"{CAPQHT_LOGICAL_PREFIX}all"
+
+# (API type, 展示标签) — 对应 message_config.capqht_parse_*
+CAPQHT_SUB_SOURCE_SPECS: List[Tuple[str, str]] = [
+    ("cea", "中国地震预警网"),
+    ("cea_pr", "中国地震预警网省级分中心"),
+    ("cwa_eew", "台湾中央气象署地震预警"),
+    ("jma_eew", "日本气象厅紧急地震速报"),
+    ("shakealert", "美国 ShakeAlert 地震预警"),
+    ("kma_eew", "韩国气象厅地震预警"),
+    ("early_est", "INGV Early-est 快速定位"),
+    ("icl", "成都高新减灾研究所预警"),
+    ("sasmex_warning", "墨西哥 SASMEX 预警"),
+    ("nmefc_tsunami", "自然资源部海啸预警"),
+    ("jma_tsunami", "日本气象厅津波警报"),
+    ("noaa_tsunami", "NOAA/USGS 海啸预警"),
+    ("gdacs_tsunami", "GDACS 海啸预警"),
+    ("cenc", "CENC 中国地震台网中心"),
+    ("cwa_report", "CWA 台湾中央气象署速报"),
+    ("jma_report", "日本气象厅地震情报"),
+    ("kma_report", "KMA 韩国气象厅速报"),
+    ("hko", "HKO 香港天文台"),
+    ("usgs", "USGS 美国地质调查局"),
+    ("emsc", "EMSC 欧洲地中海地震中心"),
+    ("gfz", "GFZ 德国地学研究中心"),
+    ("bcsf", "BCSF 法国中央地震局"),
+    ("bmkg", "BMKG 印尼气象气候地球物理局"),
+    ("bmkg_intensity", "BMKG 烈度速报"),
+    ("geonet", "GeoNet 新西兰地质灾害监测网"),
+    ("geonet_dyfi", "GeoNet DYFI"),
+    ("geonet_intensity", "GeoNet 烈度"),
+    ("tmd", "TMD 泰国气象局"),
+    ("phivolcs", "PHIVOLCS 菲律宾火山地震研究所"),
+    ("usp", "USP 巴西圣保罗大学"),
+    ("funvisis", "FUNVISIS 委内瑞拉"),
+    ("cenais", "CENAIS 古巴"),
+    ("jma_lpgm", "日本气象厅长周期地震动"),
+    ("palert_eq", "P-Alert 地震"),
+    ("sasmex_city", "SASMEX 城市烈度"),
+    ("sasmex_report", "SASMEX 速报"),
+]
+
+_CAPQHT_SHORT_TO_INTERNAL_SPECIAL: Dict[str, str] = {
+    "cea_pr": "cea-pr",
+    "cwa_eew": "cwa-eew",
+    "jma_eew": "jma",
+    "shakealert": "sa",
+    "kma_eew": "kma-eew",
+    "cwa_report": "cwa",
+    "jma_report": "jma_eq",
+    "kma_report": "kma",
+    "nmefc_tsunami": "tsunami",
+    "noaa_tsunami": "usgs_tsunami",
+}
+
+CAPQHT_TYPE_TO_INTERNAL: Dict[str, str] = {
+    short: _CAPQHT_SHORT_TO_INTERNAL_SPECIAL.get(short, short)
+    for short, _ in CAPQHT_SUB_SOURCE_SPECS
+}
+
+
+def capqht_short_to_internal(short: str) -> str:
+    s = str(short or "").strip().lower().replace("-", "_")
+    return _CAPQHT_SHORT_TO_INTERNAL_SPECIAL.get(s, CAPQHT_TYPE_TO_INTERNAL.get(s, s))
+
+
+CAPQHT_SHORT_TO_PARSE_FLAG: Dict[str, str] = {
+    short: f"capqht_parse_{short}" for short, _ in CAPQHT_SUB_SOURCE_SPECS
+}
+CAPQHT_INTERNAL_TO_PARSE_FLAG: Dict[str, str] = {
+    capqht_short_to_internal(short): flag
+    for short, flag in CAPQHT_SHORT_TO_PARSE_FLAG.items()
+}
+
+
+def capqht_parse_flag_for_internal(internal: str) -> Optional[str]:
+    key = str(internal or "").strip()
+    if not key:
+        return None
+    return CAPQHT_INTERNAL_TO_PARSE_FLAG.get(key)
+
+
+def is_capqht_url(url: str) -> bool:
+    low = (url or "").lower()
+    return "api.capquake.top" in low
+
+
+def is_capqht_all_url(url: str) -> bool:
+    path = (url or "").lower().split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    return is_capqht_url(path) and path.endswith("/v3/ws/all")
+
+
+def _any_capqht_parse_flag_enabled(config: "Config") -> bool:
+    mc = config.message_config
+    for flag in CAPQHT_SHORT_TO_PARSE_FLAG.values():
+        if bool(getattr(mc, flag, True)):
+            return True
+    return False
+
+
+def capqht_internal_enabled(config: "Config", internal: str) -> bool:
+    if config.get_active_data_provider() != DATA_PROVIDER_CAPQHT:
+        return False
+    if not config.enabled_sources.get(CAPQHT_MASTER_KEY, False):
+        return False
+    flag = capqht_parse_flag_for_internal(internal)
+    if flag:
+        return bool(getattr(config.message_config, flag, True))
+    return False
+
+
+def any_capqht_source_enabled(config: "Config") -> bool:
+    if config.get_active_data_provider() != DATA_PROVIDER_CAPQHT:
+        return False
+    if not config.enabled_sources.get(CAPQHT_MASTER_KEY, False):
+        return False
+    return _any_capqht_parse_flag_enabled(config)
+
 # 各 HTTP 数据源默认轮询间隔（秒；EQSC 2.10 起不再轮询）
 DEFAULT_HTTP_POLL_INTERVALS: Dict[str, int] = {
     P2PQUAKE_HISTORY_AGGREGATE_URL: 2,
-    JIAN_TYPHOON_HTTP: 60,  # Jian GET typhoon.php（≥1s；默认 60s）
+    JIAN_TYPHOON_HTTP: 120,  # Jian GET typhoon.php（同 IP 全站 /get 共 1 次/秒限额；默认 120s）
 }
 
 ALL_KNOWN_HTTP_SOURCE_KEYS: List[str] = (
@@ -681,7 +907,7 @@ def p2pquake_master_enabled(enabled_sources: Dict[str, Any]) -> bool:
     return bool(enabled_sources.get(P2PQUAKE_WSS_URL, False))
 
 # 应用版本号（用于更新说明弹窗“仅展示一次”及关于页）
-APP_VERSION = "2.10.0"  # 当前程序版本
+APP_VERSION = "2.11.0"  # 当前程序版本
 # HTTP / WebSocket User-Agent（面板在线展示形如 EarthquakeScroller/<version>）
 USER_AGENT = f"EarthquakeScroller/{APP_VERSION}"
 
@@ -690,14 +916,18 @@ AUTO_UPDATE_MANIFEST_URL_DEFAULT = "https://gitee.com/jian0786/Rolling-Subtitle/
 
 # 更新说明（关于页/首次启动弹窗展示，当前版本仅展示一次）
 # 每次修改 APP_VERSION 时，请同步修改下方 CHANGELOG_TEXT 的版本标题与更新条目。
-CHANGELOG_TEXT = """版本 2.10.0
+CHANGELOG_TEXT = """版本 2.11.0
 
-1、EQSC 实时通道改为 WebSocket
-2、新增跨源同事件融合，同机构通道合并为单槽展示
-3、加固跨源去重，减少同事件双报
-4、彻底下线FAN Studio Seismic Network（FSSN）
-5、删除 PancakesAPI 已下线子源
-6、删除部分死代码，精简代码库"""
+1、新增CAPQHT API
+2、WeJet 移除鉴权，并移除部分已下架数据源
+3、Wolfx 新增 JMA 海啸信息与南海海槽/北海道三陆情报
+4、EQSC 适配 wss://equake.top/v1 与 authenticate 鉴权格式
+5、Jian Project 删除已下架数据源
+6、同步设置项、迁移旧 EQSC 地址与相关清理
+7、NowQuake 烈度速报更新
+8、消息过滤去掉速报最低震级与关注区域过滤
+9、修复一直停在加载提示
+10、WeJet 支持自动切换主/备服务器"""
 
 # 应用声明（更新说明弹窗与设置-关于页共用；修改时请两处效果一致）
 APP_DECLARATION_TEXT = (
@@ -725,7 +955,7 @@ class GUIConfig:
     window_y: int = -1
     resizable: bool = True
     vsync_enabled: bool = True  # 垂直同步开关
-    target_fps: int = 30  # 目标帧率（字幕足够流畅；过高会持续拉高 CPU/电源占用）
+    target_fps: int = 60  # 默认对齐高性能预设；低/中档应用预设时为 30
     timezone: str = "Asia/Shanghai"  # 显示时区（IANA 名称），默认北京时间
     last_seen_changelog_version: str = ""  # 上次已读的更新说明版本，用于弹窗仅展示一次
     use_gpu_rendering: bool = False  # True=GPU 渲染，False=CPU(软件) 渲染，与 render_backend 同步
@@ -751,7 +981,7 @@ class GUIConfig:
     last_dismissed_update_offer_version: str = ""
     minimize_to_tray: bool = False
     toast_notifications_enabled: bool = False
-    performance_mode: str = "medium"  # low | medium | high | extreme | custom
+    performance_mode: str = "high"  # low | medium | high | extreme | custom
     image_cache_max: int = 16  # 图片纹理缓存上限（气象/沙滩球等）
     text_texture_cache_max: int = 10  # 文本纹理缓存上限
     opengl_msaa_samples: int = 0  # OpenGL 多重采样（0/2/4）；0 更省显存/内存
@@ -778,7 +1008,7 @@ class GUIConfig:
             assert self.render_backend in ("cpu", "opengl"), "render_backend 必须为 cpu 或 opengl"
             from utils.performance_presets import normalize_performance_mode
 
-            pm = normalize_performance_mode(getattr(self, "performance_mode", "medium"))
+            pm = normalize_performance_mode(getattr(self, "performance_mode", "high"))
             self.performance_mode = pm
             self.borderless = bool(getattr(self, "borderless", False))
             try:
@@ -844,7 +1074,7 @@ class GUIConfig:
 @dataclass
 class MessageConfig:
     """消息处理配置"""
-    max_message_length: int = 0
+    max_message_length: int = 0  # 兼容旧配置；字幕/TTS 已不再按此截断
     display_duration: int = 0
     # 预警无活动时长（秒）：自最后一次收到该事件更新报起，超过此时长且无更新则视为过期（默认 10 分钟）
     max_warning_inactivity_time: int = 600
@@ -873,6 +1103,8 @@ class MessageConfig:
     ali_all_parse_jma_volcano: bool = True  # 解析 福建省地震局预警
     ali_all_parse_bmkg: bool = True         # 解析 中国地震台网地震预警
     ali_all_parse_cq_eew: bool = True       # 解析 重庆市地震局预警
+    ali_all_parse_jma_tsunami: bool = True  # 解析 JMA 海啸信息
+    ali_all_parse_jma_special_eq: bool = True  # 解析南海海槽/北海道三陆情报
     # EQSC（equake.top）全局辅助源：勾选则解析对应类型
     eqsc_parse_jma_eew: bool = True
     eqsc_parse_cea: bool = True
@@ -934,18 +1166,16 @@ class MessageConfig:
     whews_parse_beijing: bool = True
     whews_parse_yunnan: bool = True
     whews_parse_ningxia: bool = True
+    whews_parse_fujian: bool = True
     whews_parse_jma_volcano: bool = True  # 无界科技 source=va 火山情报
     whews_parse_tsunami: bool = True
     whews_parse_weatheralarm: bool = False  # 与 jian_parse_weather 互斥，默认关
     whews_parse_phivolcs: bool = True
-    whews_parse_sgc: bool = True
     whews_parse_ga: bool = True
-    whews_parse_cenais: bool = True
     whews_parse_ntwc: bool = True
     whews_parse_ptwc: bool = True
     whews_parse_incois: bool = True
     whews_parse_jma_tsunami: bool = True
-    whews_parse_cat_tsunami: bool = True
     whews_parse_cwa_tsunami: bool = True
     whews_parse_early_est: bool = True
     whews_parse_cmt_usgs: bool = True
@@ -953,23 +1183,15 @@ class MessageConfig:
     whews_parse_cmt_cenc: bool = True
     whews_parse_cmt_ingv: bool = True
     whews_parse_gsras: bool = True
-    whews_parse_bgs: bool = True
     whews_parse_ipma: bool = True
-    whews_parse_ssn: bool = True
     whews_parse_afad: bool = True
-    whews_parse_sed: bool = True
     whews_parse_noa: bool = True
-    whews_parse_scsn: bool = True
-    whews_parse_iag: bool = True
-    whews_parse_igp: bool = True
     whews_parse_nepal: bool = True
-    whews_parse_typhoon: bool = False
     whews_parse_cenc_int: bool = True
     whews_parse_cmt_gfz: bool = True
     whews_parse_funvisis: bool = True
     whews_parse_cheji: bool = True
     whews_parse_nea: bool = True
-    whews_parse_jma_okiai: bool = True
     # Jian Project 子源解析开关（主提供者 api.sismotide.top/all）
     jian_parse_cea: bool = True
     jian_parse_cea_pr: bool = True
@@ -983,7 +1205,6 @@ class MessageConfig:
     jian_parse_cwa_tsunami: bool = True
     jian_parse_jma_tsunami: bool = True
     jian_parse_jma_volcano: bool = True
-    jian_parse_usgs_volcano: bool = True
     jian_parse_usgs_tsunami: bool = True
     jian_parse_cenc: bool = True
     jian_parse_ningxia: bool = True
@@ -1005,24 +1226,44 @@ class MessageConfig:
     jian_parse_ingv: bool = True
     jian_parse_usp: bool = True
     jian_parse_afad: bool = True
-    jian_parse_ipma: bool = True
-    jian_parse_noa: bool = True
-    jian_parse_sed: bool = True
-    jian_parse_scsn: bool = True
-    jian_parse_ipgp: bool = True
-    jian_parse_infp: bool = True
-    jian_parse_isc: bool = True
-    jian_parse_knmi: bool = True
-    jian_parse_ncedc: bool = True
-    jian_parse_lmu: bool = True
-    jian_parse_koeri: bool = True
-    jian_parse_gsras: bool = True
-    jian_parse_csn: bool = True
-    jian_parse_phivolcs: bool = True
-    jian_parse_ssn: bool = True
     jian_parse_ga: bool = True
-    jian_parse_igepn: bool = True
-    jian_parse_peru: bool = True
+    # CAPQHT 子源解析开关
+    capqht_parse_cea: bool = True
+    capqht_parse_cea_pr: bool = True
+    capqht_parse_cwa_eew: bool = True
+    capqht_parse_jma_eew: bool = True
+    capqht_parse_shakealert: bool = True
+    capqht_parse_kma_eew: bool = True
+    capqht_parse_early_est: bool = True
+    capqht_parse_icl: bool = True
+    capqht_parse_sasmex_warning: bool = True
+    capqht_parse_nmefc_tsunami: bool = True
+    capqht_parse_jma_tsunami: bool = True
+    capqht_parse_noaa_tsunami: bool = True
+    capqht_parse_gdacs_tsunami: bool = True
+    capqht_parse_cenc: bool = True
+    capqht_parse_cwa_report: bool = True
+    capqht_parse_jma_report: bool = True
+    capqht_parse_kma_report: bool = True
+    capqht_parse_hko: bool = True
+    capqht_parse_usgs: bool = True
+    capqht_parse_emsc: bool = True
+    capqht_parse_gfz: bool = True
+    capqht_parse_bcsf: bool = True
+    capqht_parse_bmkg: bool = True
+    capqht_parse_bmkg_intensity: bool = True
+    capqht_parse_geonet: bool = True
+    capqht_parse_geonet_dyfi: bool = True
+    capqht_parse_geonet_intensity: bool = True
+    capqht_parse_tmd: bool = True
+    capqht_parse_phivolcs: bool = True
+    capqht_parse_usp: bool = True
+    capqht_parse_funvisis: bool = True
+    capqht_parse_cenais: bool = True
+    capqht_parse_jma_lpgm: bool = True
+    capqht_parse_palert_eq: bool = True
+    capqht_parse_sasmex_city: bool = True
+    capqht_parse_sasmex_report: bool = True
     # P2PQuake WSS：同一连接下按 code 分别控制是否解析（551 地震情報 / 552 津波予報）
     p2pquake_parse_551: bool = False  # 与主源 JMA 情报互斥；默认关，优先主源
     p2pquake_parse_552: bool = True
@@ -1031,8 +1272,8 @@ class MessageConfig:
     # GlobalQuake 专用震级阈值（0 表示不限制；与全局 min_report_magnitude 独立）
     pancakes_gq_min_magnitude: float = 4.5
     # 速报震级过滤（0 表示不限制）
-    min_report_magnitude: float = 0.0
-    # 关注区域过滤（以经纬度为圆心、半径 km 内才显示）
+    min_report_magnitude: float = 0.0  # 已下线
+    # 关注区域过滤已下线（字段仅兼容旧配置）
     geo_filter_enabled: bool = False
     geo_filter_latitude: float = 39.9042
     geo_filter_longitude: float = 116.4074
@@ -1221,7 +1462,7 @@ class WebSocketConfig:
     connection_timeout: int = 10
     # 启动时相邻两路 WebSocket 建连任务之间的间隔（秒），0 表示不间隔（与旧版同时发起）
     startup_stagger_seconds: float = 1.5
-    # 无界科技 WAuth 令牌（wat_…）；建连后以纯文本首帧发送，须在 5 秒内
+    # 历史字段：WeJet 已无需鉴权，保留以免旧配置报错
     whews_token: str = ""
     # CEA App 凭证（历史字段保留兼容；公开版已不再二次鉴权）
     whews_cea_app_id: str = ""
@@ -1234,8 +1475,10 @@ class WebSocketConfig:
     jian_refresh_token: str = ""
     # 长期 Token 过期时刻（Unix 秒）；0 表示未知（仍尝试使用直至服务端拒绝）
     jian_refresh_expire_at: float = 0.0
-    # WeJet 主机：api.2v8.cn（国内，默认）/ api.beecld.com（国外）
+    # WeJet：配置键固定写主服务器；实际连接由 whews_endpoint_mode 决定
     whews_host: str = WHEWS_HOST_PRIMARY
+    # WeJet 服务器选择：auto / primary / backup
+    whews_endpoint_mode: str = WHEWS_ENDPOINT_MODE_AUTO
     # Jian API：auto / primary / backup
     jian_endpoint_mode: str = JIAN_ENDPOINT_MODE_AUTO
 
@@ -1249,7 +1492,10 @@ class WebSocketConfig:
             assert self.close_timeout > 0, "关闭超时必须大于0"
             assert self.connection_timeout > 0, "连接超时必须大于0"
             assert self.startup_stagger_seconds >= 0, "启动建连间隔不能为负"
-            self.whews_host = normalize_whews_host(getattr(self, "whews_host", WHEWS_HOST_PRIMARY))
+            self.whews_host = WHEWS_HOST_PRIMARY
+            self.whews_endpoint_mode = normalize_whews_endpoint_mode(
+                getattr(self, "whews_endpoint_mode", WHEWS_ENDPOINT_MODE_AUTO)
+            )
             self.jian_endpoint_mode = normalize_jian_endpoint_mode(
                 getattr(self, "jian_endpoint_mode", JIAN_ENDPOINT_MODE_AUTO)
             )
@@ -1324,8 +1570,9 @@ class Config:
         self.log_config = LogConfig()
 
         # 数据源配置
-        # 当前选用的数据源提供者：whews / jian（二选一，默认 Jian Project）
+        # 当前选用的数据源提供者：whews / jian / capqht（三选一，默认 Jian Project）
         self.data_provider: str = DATA_PROVIDER_JIAN
+        self.whews_host_schema: int = WHEWS_HOST_SCHEMA
         self.enabled_sources: Dict[str, bool] = {}
         self.ws_urls: List[str] = []
         self.custom_data_source_url: str = ""  # 自定义数据源 URL（http/https/ws/wss），空为关闭
@@ -1439,7 +1686,7 @@ class Config:
                 'toast_notifications_enabled': getattr(
                     self.gui_config, 'toast_notifications_enabled', False
                 ),
-                'performance_mode': getattr(self.gui_config, 'performance_mode', 'medium'),
+                'performance_mode': getattr(self.gui_config, 'performance_mode', 'high'),
                 'image_cache_max': getattr(self.gui_config, 'image_cache_max', 16),
                 'text_texture_cache_max': getattr(self.gui_config, 'text_texture_cache_max', 10),
                 'opengl_msaa_samples': getattr(self.gui_config, 'opengl_msaa_samples', 0),
@@ -1546,19 +1793,17 @@ class Config:
                 'whews_parse_beijing': getattr(self.message_config, 'whews_parse_beijing', True),
                 'whews_parse_yunnan': getattr(self.message_config, 'whews_parse_yunnan', True),
                 'whews_parse_ningxia': getattr(self.message_config, 'whews_parse_ningxia', True),
+                'whews_parse_fujian': getattr(self.message_config, 'whews_parse_fujian', True),
                 'whews_parse_jma_volcano': getattr(self.message_config, 'whews_parse_jma_volcano', True),
                 'whews_parse_tsunami': getattr(self.message_config, 'whews_parse_tsunami', True),
                 # 默认 False，与 MessageConfig / 气象互斥约定一致
                 'whews_parse_weatheralarm': getattr(self.message_config, 'whews_parse_weatheralarm', False),
                 'whews_parse_phivolcs': getattr(self.message_config, 'whews_parse_phivolcs', True),
-                'whews_parse_sgc': getattr(self.message_config, 'whews_parse_sgc', True),
                 'whews_parse_ga': getattr(self.message_config, 'whews_parse_ga', True),
-                'whews_parse_cenais': getattr(self.message_config, 'whews_parse_cenais', True),
                 'whews_parse_ntwc': getattr(self.message_config, 'whews_parse_ntwc', True),
                 'whews_parse_ptwc': getattr(self.message_config, 'whews_parse_ptwc', True),
                 'whews_parse_incois': getattr(self.message_config, 'whews_parse_incois', True),
                 'whews_parse_jma_tsunami': getattr(self.message_config, 'whews_parse_jma_tsunami', True),
-                'whews_parse_cat_tsunami': getattr(self.message_config, 'whews_parse_cat_tsunami', True),
                 'whews_parse_cwa_tsunami': getattr(self.message_config, 'whews_parse_cwa_tsunami', True),
                 'whews_parse_early_est': getattr(self.message_config, 'whews_parse_early_est', True),
                 'whews_parse_cmt_usgs': getattr(self.message_config, 'whews_parse_cmt_usgs', True),
@@ -1566,29 +1811,25 @@ class Config:
                 'whews_parse_cmt_cenc': getattr(self.message_config, 'whews_parse_cmt_cenc', True),
                 'whews_parse_cmt_ingv': getattr(self.message_config, 'whews_parse_cmt_ingv', True),
                 'whews_parse_gsras': getattr(self.message_config, 'whews_parse_gsras', True),
-                'whews_parse_bgs': getattr(self.message_config, 'whews_parse_bgs', True),
                 'whews_parse_ipma': getattr(self.message_config, 'whews_parse_ipma', True),
-                'whews_parse_ssn': getattr(self.message_config, 'whews_parse_ssn', True),
                 'whews_parse_afad': getattr(self.message_config, 'whews_parse_afad', True),
-                'whews_parse_sed': getattr(self.message_config, 'whews_parse_sed', True),
                 'whews_parse_noa': getattr(self.message_config, 'whews_parse_noa', True),
-                'whews_parse_scsn': getattr(self.message_config, 'whews_parse_scsn', True),
-                'whews_parse_iag': getattr(self.message_config, 'whews_parse_iag', True),
-                'whews_parse_igp': getattr(self.message_config, 'whews_parse_igp', True),
                 'whews_parse_nepal': getattr(self.message_config, 'whews_parse_nepal', True),
-                'whews_parse_typhoon': getattr(self.message_config, 'whews_parse_typhoon', False),
                 'whews_parse_cenc_int': getattr(self.message_config, 'whews_parse_cenc_int', True),
                 'whews_parse_cmt_gfz': getattr(self.message_config, 'whews_parse_cmt_gfz', True),
                 'whews_parse_funvisis': getattr(self.message_config, 'whews_parse_funvisis', True),
                 'whews_parse_cheji': getattr(self.message_config, 'whews_parse_cheji', True),
                 'whews_parse_nea': getattr(self.message_config, 'whews_parse_nea', True),
-                'whews_parse_jma_okiai': getattr(self.message_config, 'whews_parse_jma_okiai', True),
                 **{
                     flag: getattr(self.message_config, flag, True)
                     for flag in JIAN_SHORT_TO_PARSE_FLAG.values()
                 },
-                'min_report_magnitude': getattr(self.message_config, 'min_report_magnitude', 0.0),
-                'geo_filter_enabled': getattr(self.message_config, 'geo_filter_enabled', False),
+                **{
+                    flag: getattr(self.message_config, flag, True)
+                    for flag in CAPQHT_SHORT_TO_PARSE_FLAG.values()
+                },
+                'min_report_magnitude': 0.0,  # 已下线
+                'geo_filter_enabled': False,  # 已下线
                 'geo_filter_latitude': getattr(self.message_config, 'geo_filter_latitude', 39.9042),
                 'geo_filter_longitude': getattr(self.message_config, 'geo_filter_longitude', 116.4074),
                 'geo_filter_radius_km': getattr(self.message_config, 'geo_filter_radius_km', 1000.0),
@@ -1650,8 +1891,9 @@ class Config:
                 'jian_refresh_expire_at': float(
                     getattr(self.ws_config, 'jian_refresh_expire_at', 0) or 0
                 ),
-                'whews_host': normalize_whews_host(
-                    getattr(self.ws_config, 'whews_host', WHEWS_HOST_PRIMARY)
+                'whews_host': WHEWS_HOST_PRIMARY,
+                'whews_endpoint_mode': normalize_whews_endpoint_mode(
+                    getattr(self.ws_config, 'whews_endpoint_mode', WHEWS_ENDPOINT_MODE_AUTO)
                 ),
                 'jian_endpoint_mode': normalize_jian_endpoint_mode(
                     getattr(self.ws_config, 'jian_endpoint_mode', JIAN_ENDPOINT_MODE_AUTO)
@@ -1670,6 +1912,9 @@ class Config:
                 'max_log_size': self.log_config.max_log_size,
             },
             'DATA_PROVIDER': normalize_data_provider(getattr(self, 'data_provider', DATA_PROVIDER_JIAN)),
+            'WHEWS_HOST_SCHEMA': int(
+                getattr(self, "whews_host_schema", WHEWS_HOST_SCHEMA) or WHEWS_HOST_SCHEMA
+            ),
             'ENABLED_SOURCES': self._get_persisted_enabled_sources(),
             'CUSTOM_DATA_SOURCE_URL': self.custom_data_source_url,
             'CUSTOM_DATA_SOURCE_INSECURE_SSL': bool(
@@ -1682,6 +1927,77 @@ class Config:
     def _is_websocket_url(self, url: str) -> bool:
         """判断 URL 是否为 WebSocket 协议。"""
         return isinstance(url, str) and url.startswith(("ws://", "wss://"))
+
+    def _migrate_whews_host_primary_swap(self, saved_schema: int) -> bool:
+        """一次性将旧默认主站 api.2v8.cn 迁到 api.beecld.com，并补齐服务器选择模式。"""
+        try:
+            schema = int(saved_schema or 0)
+        except (TypeError, ValueError):
+            schema = 0
+        self.whews_host_schema = max(schema, WHEWS_HOST_SCHEMA)
+        if schema >= WHEWS_HOST_SCHEMA and str(
+            getattr(self.ws_config, "whews_endpoint_mode", "") or ""
+        ).strip():
+            # 已迁完且已有模式：仅规范配置键
+            self.ws_config.whews_host = WHEWS_HOST_PRIMARY
+            self.ws_config.whews_endpoint_mode = normalize_whews_endpoint_mode(
+                getattr(self.ws_config, "whews_endpoint_mode", WHEWS_ENDPOINT_MODE_AUTO)
+            )
+            return False
+
+        changed = False
+        old_h = _WHEWS_LEGACY_PRIMARY_HOST
+        new_h = WHEWS_HOST_PRIMARY
+        cur = normalize_whews_host(getattr(self.ws_config, "whews_host", WHEWS_HOST_PRIMARY))
+
+        # 旧「仅主机」→ 服务器选择
+        mode_raw = str(getattr(self.ws_config, "whews_endpoint_mode", "") or "").strip()
+        if not mode_raw:
+            if cur == WHEWS_HOST_BACKUP:
+                self.ws_config.whews_endpoint_mode = WHEWS_ENDPOINT_MODE_BACKUP
+            else:
+                self.ws_config.whews_endpoint_mode = WHEWS_ENDPOINT_MODE_AUTO
+            changed = True
+        else:
+            self.ws_config.whews_endpoint_mode = normalize_whews_endpoint_mode(mode_raw)
+
+        if cur == old_h:
+            changed = True
+        # ENABLED_SOURCES 里的旧主站 URL 键改写到新主服务器
+        rewritten = {}
+        for key, enabled in list(self.enabled_sources.items()):
+            if not isinstance(key, str):
+                rewritten[key] = enabled
+                continue
+            low = key.lower()
+            if old_h in low:
+                idx = low.find(old_h)
+                new_key = key[:idx] + new_h + key[idx + len(old_h) :]
+                rewritten[new_key] = bool(enabled)
+                if new_key != key:
+                    changed = True
+                continue
+            if WHEWS_HOST_BACKUP in low and "ws/" in low:
+                # 备服务器 URL 统一改成主服务器键（模式单独控制）
+                idx = low.find(WHEWS_HOST_BACKUP)
+                new_key = key[:idx] + new_h + key[idx + len(WHEWS_HOST_BACKUP) :]
+                rewritten[new_key] = bool(enabled)
+                if new_key != key:
+                    changed = True
+                continue
+            rewritten[key] = enabled
+        if rewritten != self.enabled_sources:
+            self.enabled_sources = rewritten
+            changed = True
+
+        self.ws_config.whews_host = WHEWS_HOST_PRIMARY
+        self.whews_host_schema = WHEWS_HOST_SCHEMA
+        if changed:
+            logger.info(
+                f"WeJet 主备已对调：默认主机 {old_h} → {new_h}；"
+                f"服务器选择={self.ws_config.whews_endpoint_mode}"
+            )
+        return True
 
     def _sync_p2pquake_http_with_wss(self) -> None:
         """P2PQuake 以 WSS 为实时通道；HTTP 键强制关闭，避免 HTTPPollingManager 持续轮询。
@@ -1713,10 +2029,11 @@ class Config:
 
 
     def _ensure_eqsc_ws_defaults(self) -> None:
-        """补全 EQSC WebSocket 开关键；归一旧端口地址。"""
+        """补全 EQSC WebSocket 开关键；归一旧端口/根路径到 /v1。"""
         for legacy in (
             "wss://equake.top:50023/",
             "wss://equake.top:50023",
+            "wss://equake.top/",
             "wss://equake.top",
         ):
             if legacy.rstrip("/") == EQSC_WS_URL.rstrip("/"):
@@ -1747,6 +2064,7 @@ class Config:
         return {
             JIAN_MASTER_KEY,
             WHEWS_MASTER_KEY,
+            CAPQHT_MASTER_KEY,
             WOLFX_MASTER_KEY,
             AUX_SOURCES_MASTER_KEY,
             *JIAN_SUB_SOURCE_KEYS,
@@ -1769,6 +2087,7 @@ class Config:
         """允许持久化/连接的 WebSocket URL 集合。"""
         return {
             JIAN_PROJECT_ALL_URL,
+            CAPQHT_WS_ALL_URL,
             P2PQUAKE_WSS_URL,
             NOWQUAKE_CENCINT_WSS_URL,
             WOLFX_ALL_EEW_URL,
@@ -1868,18 +2187,38 @@ class Config:
                 self.enabled_sources[url] = False
 
     def get_whews_host(self) -> str:
-        """返回当前无界科技主机。"""
-        return normalize_whews_host(getattr(self.ws_config, "whews_host", WHEWS_HOST_PRIMARY))
+        """返回当前应连接的 WeJet 主机（含自动切换后的活动主机）。"""
+        mode = normalize_whews_endpoint_mode(
+            getattr(self.ws_config, "whews_endpoint_mode", WHEWS_ENDPOINT_MODE_AUTO)
+        )
+        return whews_active_host(mode)
 
     def get_whews_endpoint_urls(self, host: Any = None) -> Dict[str, str]:
-        """WeJet 端点：仅 /ws/all（CEA/CEA-PR 随聚合推送，无二次鉴权）。"""
-        h = normalize_whews_host(host if host is not None else self.get_whews_host())
+        """WeJet 端点：配置键固定主服务器；运行时再按模式改写。"""
+        h = normalize_whews_host(host) if host is not None else WHEWS_HOST_PRIMARY
         token = (getattr(self.ws_config, "whews_token", "") or "").strip()
         return {"all": whews_ws_url("all", h, token=token)}
 
     def get_active_data_provider(self) -> str:
         """返回当前规范化后的数据源提供者。"""
         return normalize_data_provider(getattr(self, "data_provider", DATA_PROVIDER_JIAN))
+
+    def _sync_main_provider_master_flags(self) -> None:
+        """按 DATA_PROVIDER 三选一对齐主源 master 开关，避免非活动源残留 True。"""
+        provider = self.get_active_data_provider()
+        self.enabled_sources[JIAN_MASTER_KEY] = False
+        self.enabled_sources[WHEWS_MASTER_KEY] = False
+        self.enabled_sources[CAPQHT_MASTER_KEY] = False
+        for u in list(self.enabled_sources.keys()):
+            if isinstance(u, str) and is_whews_all_url(u):
+                self.enabled_sources[u] = False
+        if provider == DATA_PROVIDER_WHEWS:
+            self.enabled_sources[WHEWS_MASTER_KEY] = True
+            return
+        if provider == DATA_PROVIDER_CAPQHT:
+            self.enabled_sources[CAPQHT_MASTER_KEY] = True
+            return
+        self.enabled_sources[JIAN_MASTER_KEY] = True
 
     def is_url_active_for_provider(self, url: str, provider: Optional[str] = None) -> bool:
         """判断 URL 是否属于当前（或指定）数据源提供者。P2PQuake / Nowquake / 台风 HTTP 始终可用。"""
@@ -1922,7 +2261,9 @@ class Config:
             return u == WHEWS_MASTER_KEY or is_whews_all_url(u)
         if provider == DATA_PROVIDER_JIAN:
             return u == JIAN_MASTER_KEY or u == JIAN_PROJECT_ALL_URL or is_jian_project_url(u)
-        if is_whews_url(u) or is_jian_project_url(u):
+        if provider == DATA_PROVIDER_CAPQHT:
+            return u == CAPQHT_MASTER_KEY or u == CAPQHT_WS_ALL_URL or is_capqht_url(u)
+        if is_whews_url(u) or is_jian_project_url(u) or is_capqht_url(u):
             return False
         return False
 
@@ -1988,6 +2329,23 @@ class Config:
                 self.http_poll_intervals[url] = default_sec
         if "__custom_http__" not in self.http_poll_intervals:
             self.http_poll_intervals["__custom_http__"] = 1
+        # 旧默认 60s：同 IP 多客户端易撞 GET 全站 1 次/秒限额，抬到 120s
+        try:
+            typhoon_sec = int(self.http_poll_intervals.get(JIAN_TYPHOON_HTTP, 0) or 0)
+        except (TypeError, ValueError):
+            typhoon_sec = 0
+        if typhoon_sec == 60:
+            self.http_poll_intervals[JIAN_TYPHOON_HTTP] = 120
+            logger.info("台风 HTTP 轮询间隔已由旧默认 60s 调整为 120s（降低 429）")
+
+
+    def _ensure_capqht_source_defaults(self) -> None:
+        """补全 CAPQHT 总开关缺项。"""
+        if CAPQHT_MASTER_KEY not in self.enabled_sources:
+            self.enabled_sources[CAPQHT_MASTER_KEY] = False
+        if CAPQHT_WS_ALL_URL in self.enabled_sources:
+            if self.enabled_sources.pop(CAPQHT_WS_ALL_URL, False):
+                self.enabled_sources[CAPQHT_MASTER_KEY] = True
 
     def _ensure_jian_source_defaults(self) -> None:
         """补全 Jian Project 总开关缺项；迁移旧逻辑键到 jian_parse_*。"""
@@ -2127,6 +2485,20 @@ class Config:
         for url in (WOLFX_CWA_EEW_URL, WOLFX_CENC_EQLIST_URL, WOLFX_JMA_EQLIST_URL):
             if url not in self.enabled_sources:
                 self.enabled_sources[url] = False
+        # 禁止残留「单源」Wolfx 端点建连键（除 all_eew / cwa_eew 外一律剥离）
+        connectable = {(u or "").strip().lower().rstrip("/") for u in WOLFX_CONNECTABLE_URLS}
+        virtual = {(u or "").strip().lower().rstrip("/") for u in WOLFX_VIRTUAL_SOURCE_KEYS}
+        for key in list(self.enabled_sources.keys()):
+            if not isinstance(key, str):
+                continue
+            low = key.strip().lower()
+            if "ws-api.wolfx.jp" not in low:
+                continue
+            norm = low.rstrip("/")
+            if norm in connectable or norm in virtual:
+                continue
+            del self.enabled_sources[key]
+            logger.info(f"已移除 Wolfx 单源端点配置（改走 all_eew）: {key}")
 
 
     def _merge_config_file(self, existing: Dict[str, Any], full: Dict[str, Any]) -> Dict[str, Any]:
@@ -2178,6 +2550,24 @@ class Config:
                 deprecated_msg_keys = (
                     "ali_all_parse_geonet",
                     "ali_all_parse_ptwc",
+                    "jian_parse_usgs_volcano",
+                    "jian_parse_ipma",
+                    "jian_parse_noa",
+                    "jian_parse_sed",
+                    "jian_parse_scsn",
+                    "jian_parse_ipgp",
+                    "jian_parse_infp",
+                    "jian_parse_isc",
+                    "jian_parse_knmi",
+                    "jian_parse_ncedc",
+                    "jian_parse_lmu",
+                    "jian_parse_koeri",
+                    "jian_parse_gsras",
+                    "jian_parse_csn",
+                    "jian_parse_phivolcs",
+                    "jian_parse_ssn",
+                    "jian_parse_igepn",
+                    "jian_parse_peru",
                 )
                 for key in deprecated_msg_keys:
                     if key in msg_cfg:
@@ -2330,6 +2720,9 @@ class Config:
                     prefer=self.get_active_data_provider(),
                 )
                 enforce_jma_report_mutex(self.message_config, prefer="main")
+                # 速报最低震级 / 关注区域过滤已下线：加载时强制关闭旧配置残留
+                self.message_config.min_report_magnitude = 0.0
+                self.message_config.geo_filter_enabled = False
             
             # 加载 ALERT_CONFIG（若不存在，则触发一次旧字段迁移）
             if 'ALERT_CONFIG' in config_data:
@@ -2395,6 +2788,8 @@ class Config:
             self.enabled_sources = dict(raw_sources) if isinstance(raw_sources, dict) else {}
             self._migrate_pancakes_ws_url()
             self._migrate_nowquake_cencint_ws_url()
+            # EQSC 旧根路径须先迁到 /v1，再跑公开源清理，否则会丢开关
+            self._ensure_eqsc_ws_defaults()
             removed_ws = self._enforce_public_ws_sources()
             if removed_ws:
                 logger.info(f"已清理非公开 WebSocket 数据源: {removed_ws}")
@@ -2432,6 +2827,7 @@ class Config:
                 self.enabled_sources[AUX_SOURCES_MASTER_KEY] = True
                 self.enabled_sources[JIAN_MASTER_KEY] = True
                 self.enabled_sources[WHEWS_MASTER_KEY] = False
+                self.enabled_sources[CAPQHT_MASTER_KEY] = False
                 self.data_provider = DATA_PROVIDER_JIAN
                 logger.info("配置文件中没有数据源配置，使用默认配置（Jian Project）")
             else:
@@ -2462,13 +2858,19 @@ class Config:
             # P2PQuake：一个总开关，两条 HTTP 拉取与 WSS 项保持一致
             self._sync_p2pquake_http_with_wss()
             self._ensure_jian_source_defaults()
+            self._ensure_capqht_source_defaults()
             self._ensure_wolfx_source_defaults()
             self._ensure_whews_source_defaults()
             self._ensure_eqsc_ws_defaults()
+            self._sync_main_provider_master_flags()
 
             removed_ws = self._enforce_public_ws_sources()
             if removed_ws:
                 logger.info(f"URL 规范化后再次清理非公开 WebSocket 数据源: {removed_ws}")
+
+            # WeJet 主备对调：旧默认 api.2v8.cn → api.beecld.com（一次性）
+            raw_host_schema = config_data.get("WHEWS_HOST_SCHEMA", 1)
+            whews_host_migrated = self._migrate_whews_host_primary_swap(raw_host_schema)
             
             # 按固定顺序构建 ws_urls，确保轮播数据源顺序不变
             self.ws_urls = self._build_ws_urls_ordered()
@@ -2483,11 +2885,18 @@ class Config:
             merged['ENABLED_SOURCES'] = full['ENABLED_SOURCES']
             if version_changed:
                 merged['config_version'] = APP_VERSION
-            if version_changed or self._has_missing_keys(config_data, full) or legacy_jian_settings_removed:
+            if (
+                version_changed
+                or self._has_missing_keys(config_data, full)
+                or legacy_jian_settings_removed
+                or whews_host_migrated
+            ):
                 try:
                     if self._write_config_dict(merged):
                         if legacy_jian_settings_removed:
                             logger.info("已清理 settings.json 中遗留的 Jian Project 配置并写回")
+                        elif whews_host_migrated:
+                            logger.info("已写回 WeJet 主备对调后的主机配置")
                         else:
                             logger.info("已补全缺失配置项并写回，保留用户自定义设置")
                     else:
@@ -2607,6 +3016,7 @@ class Config:
         self.enabled_sources[AUX_SOURCES_MASTER_KEY] = True
         self.enabled_sources[JIAN_MASTER_KEY] = True
         self.enabled_sources[WHEWS_MASTER_KEY] = False
+        self.enabled_sources[CAPQHT_MASTER_KEY] = False
         self.data_provider = DATA_PROVIDER_JIAN
         self._ensure_jian_source_defaults()
         self._ensure_wolfx_source_defaults()
@@ -2639,11 +3049,15 @@ class Config:
         elif provider == DATA_PROVIDER_JIAN:
             if any_jian_source_enabled(self):
                 ws_urls.append(JIAN_PROJECT_ALL_URL)
+        elif provider == DATA_PROVIDER_CAPQHT:
+            if any_capqht_source_enabled(self):
+                ws_urls.append(CAPQHT_WS_ALL_URL)
         # Wolfx / P2PQuake / PancakesAPI（辅助源；受 aux://master 门控）
         if aux_sources_enabled(self.enabled_sources):
             if wolfx_master_enabled(self.enabled_sources):
                 if WOLFX_ALL_EEW_URL not in ws_urls:
                     ws_urls.append(WOLFX_ALL_EEW_URL)
+            # CWA 单独建连；列表虚拟键与其它单源端点绝不当独立连接
             if self.enabled_sources.get(WOLFX_CWA_EEW_URL, False):
                 if WOLFX_CWA_EEW_URL not in ws_urls:
                     ws_urls.append(WOLFX_CWA_EEW_URL)
@@ -2680,30 +3094,24 @@ class Config:
         self._notify_config_changed()
 
     def _maybe_auto_match_performance_mode(self, had_saved_performance_mode: bool) -> None:
-        """首次初始化时按系统资源自动匹配性能模式；已有用户选择或自定义时不覆盖。"""
+        """首次初始化时应用默认高性能预设；已有用户选择或自定义时不覆盖。"""
         if had_saved_performance_mode:
             from utils.performance_presets import normalize_performance_mode
 
             self.gui_config.performance_mode = normalize_performance_mode(
-                getattr(self.gui_config, "performance_mode", "medium")
+                getattr(self.gui_config, "performance_mode", "high")
             )
             return
         from utils.performance_presets import (
             apply_performance_preset,
-            detect_auto_performance_mode,
+            PERFORMANCE_MODE_HIGH,
             PERFORMANCE_MODE_LABELS,
-            _get_system_total_memory_mb,
         )
 
-        mode = detect_auto_performance_mode()
+        mode = PERFORMANCE_MODE_HIGH
         apply_performance_preset(self, mode)
         label = PERFORMANCE_MODE_LABELS.get(mode, mode)
-        logger.info(
-            "已根据本机配置自动匹配性能模式: %s（物理内存约 %dMB，CPU 核心 %d）",
-            label,
-            _get_system_total_memory_mb(),
-            os.cpu_count() or 2,
-        )
+        logger.info("已应用默认性能模式: %s（目标帧率 60fps）", label)
 
     def apply_performance_preset(self, mode: str) -> Dict[str, Any]:
         """应用低/中/高/极致性能预设，返回变更信息（均已支持热重载）。"""
@@ -2740,6 +3148,10 @@ class Config:
                 return internal
         if normalized_url == JIAN_MASTER_KEY:
             return "jian"
+        if normalized_url == CAPQHT_MASTER_KEY or is_capqht_all_url(normalized_url):
+            return "capqht"
+        if is_capqht_url(normalized_url) and normalized_url.startswith(("wss://", "ws://")):
+            return "capqht"
         # Jian Project /all（主站 api.sismotide.top 或备站 api.jianproject.cloud）
         if is_jian_project_url(normalized_url) and normalized_url.startswith(("wss://", "ws://")):
             return "jian"
@@ -2775,6 +3187,18 @@ class Config:
             "weatheralarm": "气象预警",
             "cenc": "中国地震台网中心自动测定/正式测定",
             "cenc-ir": "中国地震台网中心地震烈度速报",
+            "capqht": "CAPQHT",
+            "icl": "成都高新减灾研究所",
+            "sasmex_warning": "墨西哥 SASMEX 预警",
+            "sasmex_city": "墨西哥 SASMEX 城市烈度",
+            "sasmex_report": "墨西哥 SASMEX 速报",
+            "gdacs_tsunami": "全球灾害警报协调系统海啸预警",
+            "bmkg_intensity": "印尼 BMKG 烈度速报",
+            "geonet_dyfi": "新西兰 GeoNet DYFI",
+            "geonet_intensity": "新西兰 GeoNet 烈度",
+            "cenais": "古巴国家地震研究中心",
+            "jma_lpgm": "日本气象厅长周期地震动",
+            "palert_eq": "P-Alert",
             "cea": "中国地震预警网",
             "cea-pr": "中国地震预警网-省级预警",
             "ningxia": "宁夏地震局",
@@ -2800,7 +3224,6 @@ class Config:
             "pancakes_gq": "GlobalQuake地震预警",
             "hko": "香港天文台",
             "jian_typhoon": "实时台风",
-            "whews_typhoon": "实时台风",
             "typhoon": "实时台风",
             "usgs": "美国地质调查局",
             "sa": "美国ShakeAlert地震预警",
@@ -2815,16 +3238,17 @@ class Config:
             "funvisis": "委内瑞拉地震研究中心",
             "cheji": "自然资源部自然灾害风险预警中心",
             "nea": "新加坡国家环境局",
-            "jma_okiai": "日本气象厅冲合海啸观测",
             "p2pquake_ws": "日本气象厅地震/海啸 (P2PQuake WSS)",
-            "wolfx_jma_eew": "緊急地震速報",
+            "wolfx_jma_eew": "日本气象厅地震预警",
             "wolfx_sc_eew": "四川省地震局",
             "wolfx_fj_eew": "福建省地震局",
             "wolfx_cenc_eew": "中国地震台网",
             "wolfx_cq_eew": "重庆市地震局",
             "wolfx_cwa_eew": "台湾中央气象署",
-            "wolfx_cenc": "中国地震台网中心",
+            "wolfx_cenc": "中国地震台网中心自动测定/正式测定",
             "wolfx_jma_eqlist": "日本气象厅地震情报",
+            "wolfx_jma_tsunami": "日本气象厅海啸预警",
+            "wolfx_jma_special_eq": "日本气象厅特别地震信息",
             "bmkg": "印尼气象气候和地球物理局",
             "geonet": "新西兰 GeoNet",
             "ingv": "意大利国家地球物理与火山学研究所",
@@ -2832,26 +3256,25 @@ class Config:
             "early_est": "Early-est",
             "jma_volcano": "日本气象厅火山情报",
             "usgs_volcano": "美国地质调查局火山警戒",
-            "usgs_tsunami": "NOAA/USGS 海啸预警",
+            "usgs_tsunami": "美国国家海啸预警中心 (NTWC)",
             "eqsc": "EQSC",
-            "eqsc_jma_eew": "日本气象厅（EQSC）",
-            "eqsc_cea": "中国地震预警网（EQSC）",
-            "eqsc_cea_pr": "中国地震预警省网（EQSC）",
-            "eqsc_cwa_eew": "台湾中央气象署预警（EQSC）",
-            "eqsc_jma_report": "日本气象厅地震情报（EQSC）",
-            "eqsc_jma_tsunami": "日本气象厅海啸情报（EQSC）",
-            "eqsc_cenc": "中国地震台网中心（EQSC）",
-            "eqsc_cenc_ir": "中国地震台网中心烈度速报（EQSC）",
-            "eqsc_cwa": "台湾中央气象署（EQSC）",
-            "eqsc_hko": "香港天文台（EQSC）",
-            "eqsc_usgs": "美国地质调查局（EQSC）",
-            "eqsc_emsc": "欧洲地中海地震中心（EQSC）",
-            "eqsc_typhoon": "中央气象台台风（EQSC）",
-            "eqsc_volcano": "日本气象厅火山（EQSC）",
+            "eqsc_jma_eew": "日本气象厅地震预警",
+            "eqsc_cea": "中国地震预警网",
+            "eqsc_cea_pr": "中国地震预警网-省级预警",
+            "eqsc_cwa_eew": "台湾中央气象署地震预警",
+            "eqsc_jma_report": "日本气象厅地震情报",
+            "eqsc_jma_tsunami": "日本气象厅海啸预警",
+            "eqsc_cenc": "中国地震台网中心自动测定/正式测定",
+            "eqsc_cenc_ir": "中国地震台网中心地震烈度速报",
+            "eqsc_cwa": "台湾中央气象署",
+            "eqsc_hko": "香港天文台",
+            "eqsc_usgs": "美国地质调查局",
+            "eqsc_emsc": "欧洲地中海地震中心",
+            "eqsc_typhoon": "中央气象台台风",
+            "eqsc_volcano": "日本气象厅火山情报",
             "ptwc": "太平洋海啸预警中心 (PTWC)",
             "ntwc": "美国国家海啸预警中心 (NTWC)",
             "incois": "印度海啸早期预警中心 (INCOIS)",
-            "cat_tsunami": "墨西哥海啸预警中心 (CAT)",
             "cwa_tsunami": "台湾气象署海啸信息",
             "jma_tsunami": "日本气象厅海啸预警",
             "cmt_usgs": "USGS 矩心矩张量解",
@@ -2859,17 +3282,11 @@ class Config:
             "cmt_cenc": "中国地震台网中心矩心矩张量解",
             "cmt_ingv": "INGV 矩心矩张量解",
             "phivolcs": "菲律宾火山与地震研究所",
-            "sgc": "哥伦比亚地质服务局",
             "ga": "澳大利亚地质局",
-            "cenais": "古巴国家地震研究中心",
             "gsras": "俄罗斯地球物理局",
-            "bgs": "英国地质调查局",
             "ipma": "葡萄牙气象局",
-            "ssn": "墨西哥国家地震服务",
             "afad": "土耳其灾害和应急管理总局",
-            "sed": "瑞士地震服务中心",
             "noa": "希腊国家天文台",
-            "scsn": "南加州地震数据中心",
             "ipgp": "巴黎地球物理研究所",
             "infp": "罗马尼亚国家地球物理研究所",
             "isc": "国际地震中心",
@@ -2880,8 +3297,6 @@ class Config:
             "csn": "智利国家地震中心",
             "igepn": "厄瓜多尔地球物理研究所",
             "peru": "秘鲁地球物理研究所",
-            "iag": "阿根廷国家地震研究所",
-            "igp": "秘鲁地质矿产与金属研究所",
             "nepal": "尼泊尔地震局",
         }
         

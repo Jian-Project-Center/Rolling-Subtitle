@@ -306,16 +306,6 @@ def sanitize_display_text(text: str, config: Any = None) -> str:
     t = re.sub(r"【([^】]+)】", r"\1，", t)
     t = re.sub(r"\[([^\]]+)\]", r"\1，", t)
     t = re.sub(r"\s+", " ", t).strip("，, ")
-    max_len = 0
-    if config is not None:
-        msg_cfg = getattr(config, "message_config", None)
-        if msg_cfg is not None:
-            try:
-                max_len = int(getattr(msg_cfg, "max_message_length", 0) or 0)
-            except (TypeError, ValueError):
-                max_len = 0
-    if max_len > 0 and len(t) > max_len:
-        t = t[:max_len].rstrip() + "…"
     return t
 
 

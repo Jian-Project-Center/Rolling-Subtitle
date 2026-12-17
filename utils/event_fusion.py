@@ -21,14 +21,14 @@ EQSC_FUSION_CHANNEL_GROUPS: Tuple[frozenset, ...] = (
     frozenset({"cea-pr", "cea_pr", "eqsc_cea_pr"}),
     frozenset({"cwa-eew", "cwa_eew", "eqsc_cwa_eew", "wolfx_cwa_eew"}),
     frozenset({"jma_eq", "eqsc_jma_report", "p2pquake", "wolfx_jma_eqlist"}),
-    frozenset({"jma_tsunami", "eqsc_jma_tsunami", "p2pquake_tsunami"}),
+    frozenset({"jma_tsunami", "eqsc_jma_tsunami", "p2pquake_tsunami", "wolfx_jma_tsunami"}),
     frozenset({"cenc", "eqsc_cenc", "wolfx_cenc"}),
     frozenset({"cenc-ir", "cenc_ir", "eqsc_cenc_ir"}),
     frozenset({"cwa", "eqsc_cwa"}),
     frozenset({"hko", "eqsc_hko"}),
     frozenset({"usgs", "eqsc_usgs"}),
     frozenset({"emsc", "eqsc_emsc"}),
-    frozenset({"jian_typhoon", "eqsc_typhoon", "whews_typhoon"}),
+    frozenset({"jian_typhoon", "eqsc_typhoon"}),
     frozenset({"jma_volcano", "eqsc_volcano"}),
 )
 
@@ -55,6 +55,11 @@ _MAG_TOLERANCE = 1.0
 
 # CENC 通道族（自动/正式测定隔离）
 _CENC_REPORT_SOURCES = frozenset({"cenc", "eqsc_cenc", "wolfx_cenc"})
+
+# JMA 海啸：全国快照（非按震一报），同族跨源一律一槽
+_JMA_TSUNAMI_SOURCES = frozenset(
+    {"jma_tsunami", "eqsc_jma_tsunami", "p2pquake_tsunami", "wolfx_jma_tsunami"}
+)
 
 
 def normalize_source_key(source: str) -> str:
@@ -151,6 +156,18 @@ def normalize_fusion_event_id(event_id: str) -> str:
     return s.strip()
 
 
+def _extract_compact_origin_stamp(event_id: str) -> str:
+    """
+    从异构 event_id 抽取发震紧凑时间戳（YYYYMMDDHHMMSS）。
+    例：jma-report-20261217113152-1 / 20261217113152 → 20261217113152
+    """
+    s = str(event_id or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"(20\d{12})", s)
+    return m.group(1) if m else ""
+
+
 def event_ids_match_for_fusion(a: str, b: str) -> bool:
     """跨源 event_id 是否视为同一事件（不做自动/正式互吞）。"""
     na = normalize_fusion_event_id(a)
@@ -158,6 +175,10 @@ def event_ids_match_for_fusion(a: str, b: str) -> bool:
     if not na or not nb:
         return False
     if na == nb:
+        return True
+    # JMA 等：一侧带前缀/报次，一侧为纯 EventID
+    sa, sb = _extract_compact_origin_stamp(na), _extract_compact_origin_stamp(nb)
+    if sa and sb and sa == sb:
         return True
     # 去掉测定后缀后比较基座
     def _base(x: str) -> str:
@@ -302,6 +323,10 @@ def messages_are_same_fused_event(
 
     if not sources_in_same_fusion_group(sa, sb):
         return False
+
+    # JMA 海啸全国状态：CAPQHT / Wolfx / EQSC / P2P 只保留一槽（id 常不一致）
+    if sa in _JMA_TSUNAMI_SOURCES and sb in _JMA_TSUNAMI_SOURCES:
+        return True
 
     if event_ids_match_for_fusion(event_id_a, event_id_b):
         return True

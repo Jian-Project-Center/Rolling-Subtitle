@@ -23,6 +23,7 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "NowquakeCencintAdapter": (".nowquake_cencint_adapter", "NowquakeCencintAdapter"),
     "EqscAdapter": (".eqsc_adapter", "EqscAdapter"),
     "JianProjectAdapter": (".jian_project_adapter", "JianProjectAdapter"),
+    "CapqhtAdapter": (".capqht_adapter", "CapqhtAdapter"),
     "PancakesApiAdapter": (".pancakes_api_adapter", "PancakesApiAdapter"),
 }
 

@@ -25,13 +25,26 @@ from config import Config  # 读取全局配置与开关
 from config import USER_AGENT
 from config import (
     WHEWS_WS_URLS,
+    WHEWS_HOSTS,
     is_whews_url,
     is_whews_dedicated_endpoint,
     is_whews_cea_endpoint,
     is_whews_cea_split_endpoint,
     whews_cea_app_configured,
+    whews_ws_url,
+    rewrite_whews_api_url,
+    whews_active_host,
+    note_whews_connect_result,
+    set_whews_endpoint_mode,
+    normalize_whews_endpoint_mode,
     is_jian_project_url,
     JIAN_PROJECT_ALL_URL,
+    CAPQHT_WS_ALL_URL,
+    CAPQHT_HTTP_ALL_URL,
+    CAPQHT_MASTER_KEY,
+    is_capqht_url,
+    is_capqht_all_url,
+    any_capqht_source_enabled,
     JIAN_API_HOST_PRIMARY,
     JIAN_API_HOST_BACKUP,
     rewrite_jian_api_url,
@@ -61,6 +74,7 @@ P2PQUAKE_WSS_URL = "wss://api.p2pquake.net/v2/ws"  # P2PQuake WebSocket 地址
 HEARTBEAT_TIMEOUT_SECONDS = {  # 各源心跳超时阈值
     "whews": 90,
     "jian": 90,
+    "capqht": 90,
     "wolfx": 90,
     "nowquake": 90,  # 服务端约 60s 发一次 heartbeat
     "p2pquake": 120,
@@ -191,7 +205,9 @@ WOLFX_QUERY_RECV_CHUNK_SEC = 2.0
 WOLFX_EEW_JSON_TYPES = frozenset(
     {"jma_eew", "sc_eew", "fj_eew", "cenc_eew", "cq_eew", "cwa_eew"}
 )
-WOLFX_LIST_JSON_TYPES = frozenset({"cenc_eqlist", "jma_eqlist"})
+WOLFX_LIST_JSON_TYPES = frozenset(
+    {"cenc_eqlist", "jma_eqlist", "jma_tsunami", "jma_special_eq"}
+)
 WOLFX_DIRECT_SOURCE_TYPES = (
     "wolfx_jma_eew",
     "wolfx_sc_eew",
@@ -201,6 +217,8 @@ WOLFX_DIRECT_SOURCE_TYPES = (
     "wolfx_cwa_eew",
     "wolfx_cenc",
     "wolfx_jma_eqlist",
+    "wolfx_jma_tsunami",
+    "wolfx_jma_special_eq",
 )
 # cwa_eew 建连后等待 all_eew 首轮错峰 query 完成再发 query_cwaeew，避免两条 Wolfx 线并行抢收/抢发
 WOLFX_CWA_WAIT_ALL_EEW_BOOTSTRAP_SEC = 120.0
@@ -259,6 +277,8 @@ class WebSocketManager:
             return "whews"
         if is_jian_project_url(url or "") or "sismotide.top" in normalized:
             return "jian"
+        if is_capqht_url(url or "") or "capquake.top" in normalized:
+            return "capqht"
         if "wolfx.jp" in normalized:
             return "wolfx"
         if normalized == NOWQUAKE_CENCINT_WSS_URL.strip().lower().rstrip("/") or "nowquake.cn" in normalized:
@@ -407,6 +427,12 @@ class WebSocketManager:
             from adapters.jian_project_adapter import JianProjectAdapter
             adapter = JianProjectAdapter("jian", url)
             adapter._manager_source_type = "jian_all"
+            return adapter
+        # CAPQHT / CapQuake v3 聚合
+        if is_capqht_url(url or ""):
+            from adapters.capqht_adapter import CapqhtAdapter
+            adapter = CapqhtAdapter("capqht", url)
+            adapter._manager_source_type = "capqht_all"
             return adapter
         # P2PQuake WebSocket（解析 551 / 552）
         if 'api.p2pquake.net' in url and (url.startswith('ws://') or url.startswith('wss://')):
@@ -649,6 +675,19 @@ class WebSocketManager:
                         parsed_data["_suppress_tts"] = True
                         actual_source = self._get_source_name_from_data(parsed_data, source_name)
                         _dispatch_parsed_message(self, parsed_data, actual_source, source_name)
+                # 首连数组入队后再放行轮播，避免辅助源先到抢先上屏
+                try:
+                    self.message_callback(
+                        "__order_gate__",
+                        {"_order_gate": "whews_snapshot"},
+                    )
+                except Exception as gate_err:
+                    logger.debug(f"[{source_name}] 通知轮播顺序就绪失败: {gate_err}")
+                # /ws/all 不含 CMT/NEA 等专用端点：后台冷启动补拉（不阻塞主循环）
+                if str(data_source_type) in ("whews_all", "whews"):
+                    asyncio.create_task(
+                        self._whews_bootstrap_dedicated_sources(adapter, source_name)
+                    )
             elif data_source_type == "jian_all":
                 msg_type = ""
                 if isinstance(data, dict):
@@ -679,6 +718,36 @@ class WebSocketManager:
                         self.message_callback(
                             "__order_gate__",
                             {"_order_gate": "jian_snapshot"},
+                        )
+                    except Exception as gate_err:
+                        logger.debug(f"[{source_name}] 通知轮播顺序就绪失败: {gate_err}")
+            elif data_source_type == "capqht_all":
+                msg_type = ""
+                if isinstance(data, dict):
+                    msg_type = str(data.get("type", "")).strip().lower()
+                if isinstance(data, dict) and msg_type == "all":
+                    logger.info(f"[{source_name}] 收到 CAPQHT 聚合快照")
+                    all_parsed_data = await asyncio.to_thread(adapter.parse_all_sources, data)
+                elif isinstance(data, list):
+                    logger.info(f"[{source_name}] 收到 CAPQHT 批量帧，共 {len(data)} 条")
+                    all_parsed_data = await asyncio.to_thread(adapter.parse_all_sources, data)
+                else:
+                    one = await asyncio.to_thread(adapter.parse, data)
+                    all_parsed_data = [one] if one else []
+                _emit_bulk_parse_status(self, all_parsed_data, source_name)
+                for parsed_data in _apply_bulk_dispatch_limit(all_parsed_data):
+                    if parsed_data:
+                        actual_source = self._get_source_name_from_data(
+                            parsed_data, source_name
+                        )
+                        _dispatch_parsed_message(
+                            self, parsed_data, actual_source, source_name
+                        )
+                if isinstance(data, dict) and msg_type == "all":
+                    try:
+                        self.message_callback(
+                            "__order_gate__",
+                            {"_order_gate": "capqht_snapshot"},
                         )
                     except Exception as gate_err:
                         logger.debug(f"[{source_name}] 通知轮播顺序就绪失败: {gate_err}")
@@ -861,13 +930,27 @@ class WebSocketManager:
 
     @staticmethod
     def _wolfx_all_eew_query_commands(enabled_sources: Optional[Dict[str, Any]] = None) -> tuple[str, ...]:
-        """all_eew 建连后查询指令：固定 EEW + 已勾选的列表速报。"""
+        """all_eew 建连后查询指令：固定 EEW + 已勾选的列表/海啸/特殊情报。"""
         cmds = list(WOLFX_ALL_EEW_QUERY_COMMANDS)
-        es = enabled_sources if isinstance(enabled_sources, dict) else {}
-        if es.get(WOLFX_CENC_EQLIST_URL, False):
+        # 列表源是虚拟开关（不单独建连），必须以 Config.enabled_sources 为准；
+        # manager.enabled_sources 通常只有真实 wss URL，读不到 eqlist 勾选。
+        try:
+            cfg_es = Config().enabled_sources
+        except Exception:
+            cfg_es = {}
+        mgr_es = enabled_sources if isinstance(enabled_sources, dict) else {}
+        if cfg_es.get(WOLFX_CENC_EQLIST_URL, False) or mgr_es.get(WOLFX_CENC_EQLIST_URL, False):
             cmds.append("query_cenceqlist")
-        if es.get(WOLFX_JMA_EQLIST_URL, False):
+        if cfg_es.get(WOLFX_JMA_EQLIST_URL, False) or mgr_es.get(WOLFX_JMA_EQLIST_URL, False):
             cmds.append("query_jmaeqlist")
+        try:
+            mc = Config().message_config
+            if bool(getattr(mc, "ali_all_parse_jma_tsunami", True)):
+                cmds.append("query_jmatsunami")
+            if bool(getattr(mc, "ali_all_parse_jma_special_eq", True)):
+                cmds.append("query_jmaspecialeq")
+        except Exception:
+            pass
         return tuple(cmds)
 
     async def _wolfx_run_staggered_queries(
@@ -959,18 +1042,7 @@ class WebSocketManager:
                 self.connection_states[url] = "connecting"
 
                 connect_url = url
-                if is_whews_url(url or ""):
-                    token = (getattr(Config().ws_config, "whews_token", "") or "").strip()
-                    if not token:
-                        # 文件日志只保留 DEBUG/ERROR，故用 error 确保可诊断
-                        logger.error(
-                            f"[{source_name}] 未配置 WeJet 令牌，暂停连接"
-                            "（请统一登录或填写 wat_ 令牌）"
-                        )
-                        self.connection_states[url] = "unconnected"
-                        await asyncio.sleep(30)
-                        continue
-                    # 鉴权不走 URL 参数：建连后立即发送纯文本 token（须在 5 秒内）
+                # WeJet 已公开接入，无需令牌
                 if self._is_eqsc_url(url):
                     login = (getattr(Config().ws_config, "eqsc_login_token", "") or "").strip()
                     if not login:
@@ -1054,6 +1126,15 @@ class WebSocketManager:
                         await asyncio.sleep(15)
                         continue
 
+                if is_whews_url(url or ""):
+                    ws_cfg = Config().ws_config
+                    wh_mode = normalize_whews_endpoint_mode(
+                        getattr(ws_cfg, "whews_endpoint_mode", "auto")
+                    )
+                    set_whews_endpoint_mode(wh_mode)
+                    active_wh = whews_active_host(wh_mode)
+                    connect_url = rewrite_whews_api_url(url, active_wh)
+
                 async with websockets.connect(
                     connect_url,
                     ping_interval=self.ping_interval,
@@ -1067,6 +1148,11 @@ class WebSocketManager:
                             True,
                             getattr(Config().ws_config, "jian_endpoint_mode", "auto"),
                         )
+                    if is_whews_url(url or ""):
+                        note_whews_connect_result(
+                            True,
+                            getattr(Config().ws_config, "whews_endpoint_mode", "auto"),
+                        )
                     logger.info(f"[{source_name}] 已连接到 {connect_url.split('?', 1)[0]}")
                     self.reconnect_attempts[url] = 0
                     self.connections[url] = websocket
@@ -1078,12 +1164,12 @@ class WebSocketManager:
                         health["connect_host"] = jian_active_host(
                             getattr(Config().ws_config, "jian_endpoint_mode", "auto")
                         )
-                    self._prune_orphan_jian_status_keys()
-                    # 无界科技：连接后首帧发送纯文本令牌
                     if is_whews_url(url or ""):
-                        await self._maybe_send_whews_auth(websocket, url, source_name)
-
-                    # EQSC：建连后立即 respond_authentication
+                        health["connect_host"] = whews_active_host(
+                            getattr(Config().ws_config, "whews_endpoint_mode", "auto")
+                        )
+                    self._prune_orphan_jian_status_keys()
+                    # EQSC：建连后立即 authenticate
                     if self._is_eqsc_url(url):
                         await self._maybe_send_eqsc_auth(websocket, url, source_name)
 
@@ -1112,7 +1198,25 @@ class WebSocketManager:
                     ):
                         from adapters.nowquake_cencint_adapter import NowquakeCencintAdapter
                         if isinstance(adapter, NowquakeCencintAdapter):
+                            try:
+                                await websocket.send(
+                                    json.dumps(
+                                        {"type": "query_latest", "limit": 1},
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    )
+                                )
+                                logger.info(f"[{source_name}] 已发送 Nowquake query_latest")
+                            except Exception as e:
+                                logger.debug(f"[{source_name}] Nowquake query_latest 发送失败: {e}")
                             await self._nowquake_bootstrap_latest(adapter, source_name)
+
+
+                    # CAPQHT：建连后 HTTP /v3/all 冷启动（WS 未必推全量快照）
+                    if is_capqht_url(url or ""):
+                        asyncio.create_task(
+                            self._capqht_bootstrap_http_all(adapter, source_name)
+                        )
 
                     # Jian Project /all：高配模式才拉取历史列表，减轻内存尖峰
                     if is_jian_project_url(url or ""):
@@ -1120,7 +1224,7 @@ class WebSocketManager:
                             from utils.memory_policy import should_fetch_jian_alllist
 
                             perf = getattr(
-                                Config().gui_config, "performance_mode", "medium"
+                                Config().gui_config, "performance_mode", "high"
                             )
                             if should_fetch_jian_alllist(perf):
                                 await websocket.send("alllist")
@@ -1167,19 +1271,23 @@ class WebSocketManager:
                         False,
                         getattr(Config().ws_config, "jian_endpoint_mode", "auto"),
                     )
+                if is_whews_url(url or ""):
+                    note_whews_connect_result(
+                        False,
+                        getattr(Config().ws_config, "whews_endpoint_mode", "auto"),
+                    )
                 self._cleanup_connection(url, source_name)
-                # 无界科技鉴权失败（4401）：停止重连，避免刷令牌错误
-                if int(getattr(e, "code", 0) or 0) == 4401 and is_whews_url(url or ""):
-                    logger.error(f"[{source_name}] WeJet 鉴权失败(4401)，已停止重连，请检查令牌")
-                    self.enabled_sources[url] = False
-                    self.connection_states[url] = "auth_failed"
-                    continue
             except TimeoutError as e:
                 logger.warning(f"[{source_name}] 连接超时（握手阶段）: {e}，将按重连间隔重试")
                 if is_jian_project_url(url or ""):
                     note_jian_connect_result(
                         False,
                         getattr(Config().ws_config, "jian_endpoint_mode", "auto"),
+                    )
+                if is_whews_url(url or ""):
+                    note_whews_connect_result(
+                        False,
+                        getattr(Config().ws_config, "whews_endpoint_mode", "auto"),
                     )
                 self._cleanup_connection(url, source_name)
             except (ConnectionResetError, ConnectionAbortedError, ConnectionRefusedError, BrokenPipeError) as e:
@@ -1191,6 +1299,11 @@ class WebSocketManager:
                         False,
                         getattr(Config().ws_config, "jian_endpoint_mode", "auto"),
                     )
+                if is_whews_url(url or ""):
+                    note_whews_connect_result(
+                        False,
+                        getattr(Config().ws_config, "whews_endpoint_mode", "auto"),
+                    )
                 self._cleanup_connection(url, source_name)
             except OSError as e:
                 logger.warning(f"[{source_name}] 网络错误: {e}，将按重连间隔重试")
@@ -1198,6 +1311,11 @@ class WebSocketManager:
                     note_jian_connect_result(
                         False,
                         getattr(Config().ws_config, "jian_endpoint_mode", "auto"),
+                    )
+                if is_whews_url(url or ""):
+                    note_whews_connect_result(
+                        False,
+                        getattr(Config().ws_config, "whews_endpoint_mode", "auto"),
                     )
                 self._cleanup_connection(url, source_name)
             except Exception as e:
@@ -1223,6 +1341,11 @@ class WebSocketManager:
                     note_jian_connect_result(
                         False,
                         getattr(Config().ws_config, "jian_endpoint_mode", "auto"),
+                    )
+                if is_whews_url(url or ""):
+                    note_whews_connect_result(
+                        False,
+                        getattr(Config().ws_config, "whews_endpoint_mode", "auto"),
                     )
                 self._cleanup_connection(url, source_name)
             
@@ -1554,6 +1677,7 @@ class WebSocketManager:
         normalized = (url or "").strip().lower().rstrip("/")
         known = {
             EQSC_WS_URL.strip().lower().rstrip("/"),
+            "wss://equake.top/v1",
             "wss://equake.top:50023",
             "wss://equake.top",
         }
@@ -1567,7 +1691,7 @@ class WebSocketManager:
         return ("none", "")
 
     async def _maybe_send_eqsc_auth(self, websocket: Any, url: str, source_name: str) -> None:
-        """EQSC 建连后发送 respond_authentication（AccessToken + scopes）。"""
+        """EQSC 建连后发送 authenticate（AccessToken + scopes 数组）。"""
         if not self._is_eqsc_url(url):
             return
         try:
@@ -1605,11 +1729,11 @@ class WebSocketManager:
                 "eqsc_parse_typhoon": bool(getattr(mc, "eqsc_parse_typhoon", True)),
                 "eqsc_parse_volcano": bool(getattr(mc, "eqsc_parse_volcano", False)),
             }
-            scopes = build_eqsc_scopes(flags) or "ALL"
+            scopes = build_eqsc_scopes(flags) or ["ALL"]
             payload = build_respond_authentication_message(token, scopes, include_training=False)
             await websocket.send(payload)
             self._eqsc_auth_status[url] = ("pending", f"已发送鉴权（scopes={scopes}）")
-            logger.info(f"[{source_name}] 已发送 EQSC respond_authentication scopes={scopes}")
+            logger.info(f"[{source_name}] 已发送 EQSC authenticate scopes={scopes}")
         except Exception as e:
             self._eqsc_auth_status[url] = ("failed", str(e))
             logger.warning(f"[{source_name}] 发送 EQSC 鉴权失败: {e}")
@@ -1644,16 +1768,6 @@ class WebSocketManager:
             detail = raw_payload.strip()
         elif isinstance(raw_payload, dict):
             payload = raw_payload
-            for key in ("success", "ok", "authenticated", "result", "status"):
-                if key in payload:
-                    val = payload.get(key)
-                    if isinstance(val, bool):
-                        ok = val
-                    else:
-                        ok = str(val).strip().lower() in (
-                            "1", "true", "ok", "success", "yes", "200", "0",
-                        )
-                    break
             detail = str(
                 payload.get("message")
                 or payload.get("msg")
@@ -1662,12 +1776,25 @@ class WebSocketManager:
                 or ""
             ).strip()
             code = payload.get("code")
-            if code is not None and not detail:
-                detail = f"code={code}"
-            if not any(k in payload for k in ("success", "ok", "authenticated", "result", "status")):
-                if code is None or str(code) in ("0", "200", "ok"):
-                    blob = str(payload).lower()
-                    ok = ("error" not in blob) or ("success" in blob)
+            # 新文档：code=0 表示鉴权成功
+            if code is not None:
+                try:
+                    ok = int(code) == 0
+                except (TypeError, ValueError):
+                    ok = str(code).strip().lower() in ("0", "200", "ok")
+                if not detail:
+                    detail = f"code={code}"
+            else:
+                for key in ("success", "ok", "authenticated", "result", "status"):
+                    if key in payload:
+                        val = payload.get(key)
+                        if isinstance(val, bool):
+                            ok = val
+                        else:
+                            ok = str(val).strip().lower() in (
+                                "1", "true", "ok", "success", "yes", "200", "0",
+                            )
+                        break
         if ok:
             self._eqsc_auth_status[url] = ("ok", detail or "WebSocket 鉴权成功")
             logger.info(f"[{source_name}] EQSC authentication_result 成功: {detail or 'ok'}")
@@ -1676,25 +1803,9 @@ class WebSocketManager:
             logger.warning(f"[{source_name}] EQSC authentication_result 失败: {detail or data}")
 
     async def _maybe_send_whews_auth(self, websocket: Any, url: str, source_name: str) -> None:
-        """
-        WeJet 建连后立即发送纯文本令牌（首帧）。
-
-        若 5 秒内未发送，服务端以关闭码 4401 断开。
-        CEA 端点在令牌鉴权后还会收到 hello，需再发 App auth（见 _handle_whews_cea_control）。
-        """
-        if not is_whews_url(url or ""):
-            return
-        token = (getattr(Config().ws_config, "whews_token", "") or "").strip()
-        if not token:
-            logger.warning(f"[{source_name}] WeJet 令牌为空，无法鉴权")
-            return
-        try:
-            await websocket.send(token)
-            logger.info(f"[{source_name}] 已发送 WeJet 纯文本令牌鉴权")
-            if is_whews_cea_endpoint(url or ""):
-                self._whews_cea_auth_status[url] = ("ok", "无需 App 鉴权（已取消二次鉴权）")
-        except Exception as e:
-            logger.warning(f"[{source_name}] 发送 WeJet 令牌失败: {e}")
+        """WeJet 已无需鉴权；保留空实现兼容旧调用。"""
+        _ = (websocket, url, source_name)
+        return
 
     def _cancel_whews_cea_refresh(self, url: str) -> None:
         """取消指定连接的 CEA AccessToken 续票任务。"""
@@ -1851,6 +1962,42 @@ class WebSocketManager:
         return ("none", "")
 
 
+
+    async def _capqht_bootstrap_http_all(self, adapter: Any, source_name: str):
+        """CAPQHT 建连后拉取 HTTP /v3/all 并下发（抑制 TTS），再放行轮播门控。"""
+        try:
+            from adapters.capqht_adapter import CapqhtAdapter
+
+            if not isinstance(adapter, CapqhtAdapter):
+                return
+            all_parsed = await asyncio.to_thread(adapter.fetch_http_all, CAPQHT_HTTP_ALL_URL)
+            if not all_parsed:
+                # 无数据也放行门控，避免一直卡在加载提示
+                try:
+                    self.message_callback(
+                        "__order_gate__",
+                        {"_order_gate": "capqht_snapshot"},
+                    )
+                except Exception:
+                    pass
+                return
+            _emit_bulk_parse_status(self, all_parsed, source_name)
+            for parsed_data in _apply_bulk_dispatch_limit(all_parsed):
+                if not parsed_data:
+                    continue
+                parsed_data["_suppress_tts"] = True
+                actual_source = self._get_source_name_from_data(parsed_data, source_name)
+                _dispatch_parsed_message(self, parsed_data, actual_source, source_name)
+            try:
+                self.message_callback(
+                    "__order_gate__",
+                    {"_order_gate": "capqht_snapshot"},
+                )
+            except Exception as gate_err:
+                logger.debug(f"[{source_name}] CAPQHT 快照门控通知失败: {gate_err}")
+        except Exception as e:
+            logger.warning(f"[{source_name}] CAPQHT HTTP 冷启动异常: {e}")
+
     def _classify_startup_group(self, url: str) -> str:
         """
         启动分组：
@@ -1865,6 +2012,8 @@ class WebSocketManager:
             return "whews"
         if "sismotide.top" in normalized_url or "jianproject.cloud" in normalized_url or "jian://" in normalized_url:
             return "jian"
+        if "capquake.top" in normalized_url or "capqht://" in normalized_url:
+            return "capqht"
         if "p2pquake" in normalized_url:
             return "p2pquake"
         if "wolfx.jp" in normalized_url:
@@ -1896,15 +2045,116 @@ class WebSocketManager:
         except Exception as e:
             logger.warning(f"[{source_name}] Nowquake 首连拉取失败: {e}")
 
+    async def _whews_bootstrap_dedicated_sources(
+        self, all_adapter: Any, source_name: str
+    ) -> None:
+        """
+        WeJet /ws/all 不含 CMT / NEA / cenc_int / cheji 等专用端点。
+        对已勾选解析的源各连一次专用 WS，取首帧补「已解析」与可选上屏。
+        """
+        try:
+            from adapters.whews_adapter import (
+                WHEWS_DEDICATED_BOOTSTRAP_PATHS,
+                WhewsAdapter,
+                resolve_whews_internal_source,
+            )
+        except Exception as e:
+            logger.debug(f"[{source_name}] WeJet 专用端点冷启动导入失败: {e}")
+            return
+        try:
+            cfg = Config()
+            host = cfg.get_whews_host()
+            enabled = set()
+            if hasattr(all_adapter, "_enabled_internal_sources"):
+                enabled = set(all_adapter._enabled_internal_sources() or set())
+            paths: List[str] = []
+            for path in WHEWS_DEDICATED_BOOTSTRAP_PATHS:
+                internal = resolve_whews_internal_source(path) or path
+                if internal in enabled:
+                    paths.append(path)
+            if not paths:
+                return
+            logger.info(
+                f"[{source_name}] WeJet 专用端点冷启动：{', '.join(paths)}"
+            )
+            # 当前活动主机优先，失败再试另一台
+            hosts: List[str] = [host] + [h for h in WHEWS_HOSTS if h != host]
+            ok_n = 0
+            for path in paths:
+                if not self._running:
+                    break
+                last_err: Optional[BaseException] = None
+                got = False
+                for try_host in hosts:
+                    url = whews_ws_url(path, try_host)
+                    try:
+                        async with websockets.connect(
+                            url,
+                            open_timeout=10,
+                            max_size=4 * 1024 * 1024,
+                            ping_interval=20,
+                            ping_timeout=20,
+                        ) as ws:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=12)
+                        if isinstance(raw, (bytes, bytearray)):
+                            raw = raw.decode("utf-8", errors="replace")
+                        data = json.loads(raw)
+                        ded_adapter = WhewsAdapter(f"whews_{path}", url)
+                        if hasattr(all_adapter, "_config"):
+                            ded_adapter._config = all_adapter._config
+                        parsed = await asyncio.to_thread(ded_adapter.parse, data)
+                        if not parsed:
+                            last_err = RuntimeError("首帧无法解析")
+                            continue
+                        parsed["_suppress_tts"] = True
+                        # 先记设置页「已解析」，再视情况入队
+                        status_msg = dict(parsed)
+                        status_msg["_parse_status_only"] = True
+                        actual = self._get_source_name_from_data(parsed, path)
+                        try:
+                            self.message_callback(actual, status_msg)
+                        except Exception:
+                            pass
+                        _dispatch_parsed_message(self, parsed, actual, source_name)
+                        ok_n += 1
+                        got = True
+                        if try_host != host:
+                            logger.info(
+                                f"[{source_name}] 专用端点 {path} 主站失败，已用备用 {try_host} 冷启动成功"
+                            )
+                        break
+                    except Exception as e:
+                        last_err = e
+                        continue
+                if not got:
+                    logger.debug(
+                        f"[{source_name}] 专用端点 {path} 冷启动失败: {last_err}"
+                    )
+                await asyncio.sleep(0.35)
+            if ok_n:
+                logger.info(
+                    f"[{source_name}] WeJet 专用端点冷启动完成：成功 {ok_n}/{len(paths)}"
+                )
+        except Exception as e:
+            logger.warning(f"[{source_name}] WeJet 专用端点冷启动异常: {e}")
+
     def _collect_desired_ws_urls(self, config: Config) -> list:
         """按当前配置收集应连接的 WebSocket URL 列表。"""
-        # 关闭废弃 cenc / 拆分 cea 线；保留国内站 /ws/cea_all
+        # 关闭废弃 cenc / 拆分 cea 线；保留 /ws/cea_all
         if hasattr(config, "_disable_whews_dedicated_endpoints"):
             config._disable_whews_dedicated_endpoints()
+        if hasattr(config, "_ensure_wolfx_source_defaults"):
+            config._ensure_wolfx_source_defaults()
+        wolfx_ok = {(u or "").strip().lower().rstrip("/") for u in WOLFX_URLS}
         enabled_urls = []
         for url in config.ws_urls:
             if hasattr(config, "is_url_active_for_provider") and not config.is_url_active_for_provider(url):
                 continue
+            # Wolfx：仅允许 all_eew / cwa_eew 建连；虚拟列表键与其它单源端点一律跳过
+            low = (url or "").strip().lower()
+            if "ws-api.wolfx.jp" in low:
+                if low.rstrip("/") not in wolfx_ok:
+                    continue
             if config.enabled_sources.get(url, True):
                 enabled_urls.append(url)
         custom_url = (config.custom_data_source_url or "").strip()
@@ -1920,7 +2170,10 @@ class WebSocketManager:
         enabled_urls = self._collect_desired_ws_urls(config)
         for url in enabled_urls:
             self.enabled_sources[url] = True
-        
+        # 同步 Wolfx 列表虚拟开关（经 all_eew 查询，不单独建连）
+        for vurl in (WOLFX_CENC_EQLIST_URL, WOLFX_JMA_EQLIST_URL):
+            self.enabled_sources[vurl] = bool(config.enabled_sources.get(vurl, False))
+
         if not enabled_urls:
             logger.warning("ws_urls为空，没有可连接的数据源！")
             logger.warning(f"config.ws_urls = {config.ws_urls}")
@@ -1931,6 +2184,7 @@ class WebSocketManager:
         # 创建所有连接任务
         grouped_urls: Dict[str, list] = {
             "jian": [],
+            "capqht": [],
             "whews": [],
             "p2pquake": [],
             "wolfx": [],
@@ -1942,7 +2196,7 @@ class WebSocketManager:
             grouped_urls[self._classify_startup_group(url)].append(url)
 
         # 启动阶段顺序固定：whews -> p2pquake -> wolfx -> eqsc -> pancakes -> other
-        startup_stages = ("whews", "jian", "p2pquake", "wolfx", "eqsc", "pancakes", "other")
+        startup_stages = ("whews", "jian", "capqht", "p2pquake", "wolfx", "eqsc", "pancakes", "other")
         tasks = []
         urls_for_tasks = []
         stagger = float(getattr(config.ws_config, "startup_stagger_seconds", 1.5) or 0.0)
@@ -2023,6 +2277,10 @@ class WebSocketManager:
             getattr(config.ws_config, "jian_endpoint_mode", "auto")
         )
         set_jian_endpoint_mode(jian_mode)
+        whews_mode = normalize_whews_endpoint_mode(
+            getattr(config.ws_config, "whews_endpoint_mode", "auto")
+        )
+        set_whews_endpoint_mode(whews_mode)
         jian_host = jian_active_host(jian_mode)
         desired = self._collect_desired_ws_urls(config)
         desired_set = set(desired)
@@ -2032,6 +2290,8 @@ class WebSocketManager:
             self.enabled_sources[url] = url in desired_set
         for url in desired:
             self.enabled_sources[url] = True
+        for vurl in (WOLFX_CENC_EQLIST_URL, WOLFX_JMA_EQLIST_URL):
+            self.enabled_sources[vurl] = bool(config.enabled_sources.get(vurl, False))
 
         # Jian 主/备切换：规范 URL 不变，但需强制重连以换握手主机
         force_restart: set = set()

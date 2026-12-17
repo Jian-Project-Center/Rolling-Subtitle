@@ -22,7 +22,7 @@ from utils.logger import get_logger
 logger = get_logger()
 
 EQSC_BASE_URL = "https://equake.top"
-EQSC_WS_URL = "wss://equake.top/"
+EQSC_WS_URL = "wss://equake.top/v1"
 EQSC_CREATE_REFRESH_TOKEN_URL = f"{EQSC_BASE_URL}/createRefreshToken/v1"
 EQSC_CREATE_ACCESS_TOKEN_URL = f"{EQSC_BASE_URL}/createAccessToken/v1"
 
@@ -351,12 +351,12 @@ EQSC_SCOPE_FLAG_FIELD: Dict[str, str] = {
 }
 
 
-def build_eqsc_scopes(enabled_parse_flags: Dict[str, bool]) -> str:
+def build_eqsc_scopes(enabled_parse_flags: Dict[str, bool]) -> list:
     """
-    根据解析开关构造 WebSocket scopes 字符串。
+    根据解析开关构造 WebSocket scopes 列表。
 
     enabled_parse_flags 键为 eqsc_parse_* 字段名。
-    全部开启时返回 ALL。
+    全部开启时返回 ["ALL"]。
     """
     selected = []
     # 订阅用 scope：烈度详情由列表触发 HTTP 拉取，不必单独订阅
@@ -366,27 +366,47 @@ def build_eqsc_scopes(enabled_parse_flags: Dict[str, bool]) -> str:
         if flag and bool(enabled_parse_flags.get(flag, True)):
             selected.append(scope)
     if not selected:
-        return ""
+        return []
     if len(selected) >= len(subscribe_scopes):
-        return "ALL"
-    return ",".join(selected)
+        return ["ALL"]
+    return selected
 
 
-def build_respond_authentication_message(
+def build_authenticate_message(
     access_token: str,
-    scopes: str,
+    scopes,
     *,
     include_training: bool = False,
 ) -> str:
-    """构造 EQSC WebSocket respond_authentication JSON。"""
+    """构造 EQSC WebSocket authenticate JSON（文档：wss://equake.top/v1）。"""
     import json
 
+    if isinstance(scopes, str):
+        scopes_list = [s.strip() for s in scopes.split(",") if s.strip()] or ["ALL"]
+    elif isinstance(scopes, (list, tuple)):
+        scopes_list = [str(s).strip() for s in scopes if str(s).strip()] or ["ALL"]
+    else:
+        scopes_list = ["ALL"]
     payload = {
-        "type": "respond_authentication",
+        "type": "authenticate",
         "data": {
             "accessToken": (access_token or "").strip(),
-            "scopes": (scopes or "ALL").strip() or "ALL",
-            "isTrainingIncluded": "true" if include_training else "false",
+            "scopes": scopes_list,
         },
     }
+    # include_training 保留参数兼容旧调用；新协议示例未使用该字段
+    _ = include_training
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+# 兼容旧名
+def build_respond_authentication_message(
+    access_token: str,
+    scopes,
+    *,
+    include_training: bool = False,
+) -> str:
+    """兼容旧调用名，实际发送 authenticate。"""
+    return build_authenticate_message(
+        access_token, scopes, include_training=include_training
+    )

@@ -58,8 +58,6 @@ _ALL_STREAM_ORDER: List[str] = [
     "afad",
     "ipma",
     "noa",
-    "sed",
-    "scsn",
     "ipgp",
     "infp",
     "isc",
@@ -71,7 +69,6 @@ _ALL_STREAM_ORDER: List[str] = [
     "gsras",
     "csn",
     "phivolcs",
-    "ssn",
     "ga",
     "igepn",
     "peru",
@@ -82,17 +79,17 @@ _ALL_STREAM_ORDER: List[str] = [
 
 # 不在 /all、但客户端会播的源：插在语义相邻位置，或队尾
 _ALL_STREAM_EXTRAS: List[str] = [
-    "海啸信息", "ntwc", "ptwc", "incois", "cat_tsunami", "eqsc_jma_tsunami",
+    "海啸信息", "ntwc", "ptwc", "incois", "eqsc_jma_tsunami",
     "cenc-ir", "wolfx_cenc", "eqsc_cenc", "eqsc_cenc_ir",
     "guangxi", "fujian", "sichuan", "shaanxi", "hubei",
     "eqsc_cwa", "eqsc_cwa_eew", "eqsc_cea", "eqsc_cea_pr",
     "p2pquake", "wolfx_jma_eqlist", "eqsc_jma_report", "p2pquake_tsunami",
+    "wolfx_jma_tsunami", "wolfx_jma_special_eq",
     "eqsc_volcano",
     "eqsc_hko", "eqsc_usgs", "eqsc_emsc",
-    "sgc", "cenais",
     "cmt_usgs", "cmt_emsc", "cmt_cenc", "cmt_ingv",
     # 台风：不在 /all，放最后
-    "jian_typhoon", "eqsc_typhoon", "whews_typhoon",
+    "jian_typhoon", "eqsc_typhoon",
 ]
 
 _WARNING_SOURCES = frozenset({
@@ -136,7 +133,6 @@ def _build_all_stream_priority_and_order() -> tuple:
     _insert_after("海啸信息", "ntwc")
     _insert_after("ntwc", "ptwc")
     _insert_after("ptwc", "incois")
-    _insert_after("incois", "cat_tsunami")
     _insert_after("jma_tsunami", "eqsc_jma_tsunami")
     _insert_after("jma_tsunami", "p2pquake_tsunami")
     _insert_after("cenc", "cenc-ir")
@@ -155,12 +151,12 @@ def _build_all_stream_priority_and_order() -> tuple:
     _insert_after("jma_eq", "p2pquake")
     _insert_after("p2pquake", "wolfx_jma_eqlist")
     _insert_after("wolfx_jma_eqlist", "eqsc_jma_report")
+    _insert_after("eqsc_jma_report", "wolfx_jma_tsunami")
+    _insert_after("wolfx_jma_tsunami", "wolfx_jma_special_eq")
     _insert_after("hko", "eqsc_hko")
     _insert_after("usgs", "eqsc_usgs")
     _insert_after("emsc", "eqsc_emsc")
     _insert_after("usgs_volcano", "eqsc_volcano")
-    _insert_after("phivolcs", "sgc")
-    _insert_after("ga", "cenais")
 
     for s in _ALL_STREAM_EXTRAS:
         if s not in fixed:
@@ -187,7 +183,6 @@ SOURCE_FIXED_ORDER_INDEX: Dict[str, int] = {
 _EVICT_PRIORITY_OVERRIDE: Dict[str, int] = {
     "jian_typhoon": 20,
     "eqsc_typhoon": 20,
-    "whews_typhoon": 20,
     "weatheralarm": 1,
     "tsunami": 2,
     "海啸信息": 2,
@@ -219,6 +214,39 @@ def get_fusion_rank(source: str) -> tuple:
     return (pri, order)
 
 
+def _shock_time_sort_key(shock_time: Optional[str]) -> float:
+    """发震时间越大越新；无法解析为 0。"""
+    text = str(shock_time or "").strip()
+    if not text:
+        return 0.0
+    try:
+        from utils import timezone_utils
+
+        dt = timezone_utils.parse_display_time(text)
+        if dt is None:
+            return 0.0
+        return (
+            dt.year * 1e10
+            + dt.month * 1e8
+            + dt.day * 1e6
+            + dt.hour * 1e4
+            + dt.minute * 100
+            + dt.second
+        )
+    except Exception:
+        return 0.0
+
+
+def _report_recency_rank(message: "MessageItem") -> tuple:
+    """同 source 择新：先发震时间，再入队墙钟，再 event_id/文本。"""
+    return (
+        _shock_time_sort_key(getattr(message, "shock_time", None)),
+        float(getattr(message, "timestamp", 0.0) or 0.0),
+        str(getattr(message, "event_id", "") or ""),
+        str(getattr(message, "text", "") or ""),
+    )
+
+
 @dataclass
 class MessageItem:
     """消息项"""
@@ -228,7 +256,7 @@ class MessageItem:
     message_type: str = "report"  # 消息类型：'warning'（预警）、'report'（速报）、'weather'（气象预警）
     source: str = ""
     image_path: Optional[str] = None  # 图片路径（用于气象预警）
-    fallback_image_path: Optional[str] = None  # 保留字段；气象预警图标已改为仅 NMC 在线，不再使用本地回退
+    fallback_image_path: Optional[str] = None  # 兼容字段；气象预警优先本地 p00 图库，缺失再官方拉取
     event_id: str = ""  # 事件唯一ID，用于识别同一条地震事件的更新
     shock_time: Optional[str] = None  # 发震时间（用于预警消息有效期检查）
     parsed_data: Optional[Dict] = None  # 气象：颜色/图片热更新；预警：轮播时白字提示与烈度需保留解析字段
@@ -726,21 +754,10 @@ class MessageBuffer:
             
             for idx, message in enumerate(messages):
                 source = message.source
-                # 如果该数据源已有消息，比较时间戳，保留最新的
+                # 如果该数据源已有消息，保留发震更新者（避免 funvisis 等多事件连推留下旧震）
                 if source in source_to_latest_msg:
                     existing_msg = source_to_latest_msg[source]
-                    # 确定性规则：先比时间戳，再比 event_id，再比文本，避免同时间戳顺序抖动
-                    new_rank = (
-                        float(message.timestamp or 0.0),
-                        str(message.event_id or ''),
-                        str(message.text or ''),
-                    )
-                    old_rank = (
-                        float(existing_msg.timestamp or 0.0),
-                        str(existing_msg.event_id or ''),
-                        str(existing_msg.text or ''),
-                    )
-                    if new_rank > old_rank:
+                    if _report_recency_rank(message) > _report_recency_rank(existing_msg):
                         source_to_latest_msg[source] = message
                     message_source_map.append(source)
                 else:
@@ -769,6 +786,21 @@ class MessageBuffer:
                         # 如果内容完全一致，则认为是重复更新，忽略它，避免重复轮播相同内容
                         if message.text == existing_msg.text and message.image_path == existing_msg.image_path:
                             logger.debug(f"忽略重复更新消息: {message.source}")
+                            unique_results.append(False)
+                            replaced = True
+                            break
+                        # 不同事件：勿用更旧发震覆盖槽内更新者
+                        if (
+                            message.event_id
+                            and existing_msg.event_id
+                            and message.event_id != existing_msg.event_id
+                            and _shock_time_sort_key(message.shock_time)
+                            < _shock_time_sort_key(existing_msg.shock_time)
+                        ):
+                            logger.debug(
+                                f"忽略更旧速报覆盖: keep={existing_msg.source} "
+                                f"keep_shock={existing_msg.shock_time} drop_shock={message.shock_time}"
+                            )
                             unique_results.append(False)
                             replaced = True
                             break

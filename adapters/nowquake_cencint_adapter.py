@@ -43,8 +43,20 @@ class NowquakeCencintAdapter(BaseAdapter):
         if not isinstance(raw_data, dict):
             return None
 
+        msg_type = str(raw_data.get("type") or "").strip().lower()
+        if msg_type in ("heartbeat", "pong", "ping", "error"):
+            return None
+        meta = raw_data.get("metadata") if isinstance(raw_data.get("metadata"), dict) else {}
+        meta_type = str(meta.get("type") or "").strip().lower()
+        if meta_type in ("heartbeat", "pong"):
+            return None
         schema_type = str((raw_data.get("schema") or {}).get("type") or "").strip()
-        if schema_type == "cenc-intensity-stream":
+        if schema_type in (
+            "cenc-intensity-stream",
+            "cenc-intensity-event-list",
+            "cenc-intensity-report-list",
+            "cenc-intensity-error",
+        ):
             return None
         if schema_type == "cenc-intensity-report-collection":
             items = raw_data.get("data") if isinstance(raw_data.get("data"), list) else []
@@ -82,9 +94,14 @@ class NowquakeCencintAdapter(BaseAdapter):
                 logger.debug("[cenc-ir/nowquake] /v2/events 无有效 eventId")
                 return None
             detail = requests.get(
-                f"{NOWQUAKE_CENCINT_HTTP_BASE}/v2/events/{event_id}",
+                f"{NOWQUAKE_CENCINT_HTTP_BASE}/v2/events/{event_id}/reports/latest",
                 timeout=timeout,
             )
+            if detail.status_code in (404, 410):
+                detail = requests.get(
+                    f"{NOWQUAKE_CENCINT_HTTP_BASE}/v2/events/{event_id}",
+                    timeout=timeout,
+                )
             if detail.status_code in (404, 410):
                 logger.debug("[cenc-ir/nowquake] 事件 %s 已撤销或不可用", event_id)
                 return None
@@ -123,15 +140,20 @@ class NowquakeCencintAdapter(BaseAdapter):
                 if isinstance(shock_raw, (int, float)):
                     shock_time = timezone_utils.ms_timestamp_utc_to_display(float(shock_raw))
                 else:
-                    # 文档：时间均为 UTC+8
-                    shock_time = timezone_utils.cst_to_display(str(shock_raw))
+                    # 文档：yyyy-MM-ddTHH:mm:ss.SSS+08:00
+                    shock_time = timezone_utils.flexible_time_to_display(str(shock_raw))
             except Exception:
                 shock_time = str(shock_raw)
 
         mag = self._safe_float(event.get("magnitude"), 0.0)
         lat = self._safe_float(epicenter.get("latitude"), 0.0)
         lon = self._safe_float(epicenter.get("longitude"), 0.0)
-        depth = self._safe_float(event.get("depth"), 0.0)
+        depth_raw = event.get("depth")
+        depth: Optional[float] = None
+        if depth_raw is not None and str(depth_raw).strip() != "":
+            d = self._safe_float(depth_raw, -1.0)
+            if d >= 0:
+                depth = d
         event_id = str(identity.get("eventId") or event.get("eventId") or "").strip()
         report_number = int(identity.get("reportNumber") or report.get("reportNumber") or 0)
         update_time = str(
@@ -163,7 +185,6 @@ class NowquakeCencintAdapter(BaseAdapter):
             "magnitude": mag,
             "latitude": lat,
             "longitude": lon,
-            "depth": depth,
             "organization": NOWQUAKE_CENCINT_ORG,
             "event_id": event_id,
             "max_intensity": max_int if max_int > 0 else None,
@@ -171,6 +192,13 @@ class NowquakeCencintAdapter(BaseAdapter):
             "report_number": report_number,
             "raw_data": envelope,
         }
+        if depth is not None:
+            result["depth"] = depth
+        is_jump = identity.get("isJump")
+        if is_jump is None:
+            is_jump = report.get("isJump")
+        if isinstance(is_jump, bool):
+            result["cenc_ir_is_jump"] = is_jump
         if info_text:
             result["cenc_ir_intensity_info_text"] = info_text
         if stations:

@@ -13,8 +13,10 @@ from typing import Any, Dict, Tuple
 from config import (
     DEFAULT_HTTP_POLL_INTERVALS,
     JIAN_SHORT_TO_PARSE_FLAG,
+    CAPQHT_SHORT_TO_PARSE_FLAG,
     JIAN_SUB_SOURCE_KEYS,
     JIAN_MASTER_KEY,
+    CAPQHT_MASTER_KEY,
     WOLFX_MASTER_KEY,
     AUX_SOURCES_MASTER_KEY,
     P2PQUAKE_HTTP_SOURCE_KEYS,
@@ -37,7 +39,7 @@ PERFORMANCE_MODE_EXTREME = "extreme"
 PERFORMANCE_MODE_CUSTOM = "custom"
 
 # 各档位目标资源上限（CPU 占全机百分比、进程 RSS MB）
-# 含 PyQt 主窗口基线；滚动流畅优先（≥30fps），再压缓存/模糊/MSAA。
+# 含 PyQt 主窗口基线；低/中 30fps，高/极致 60fps；再压缓存/模糊/MSAA。
 PERFORMANCE_MODE_BUDGETS: Dict[str, Tuple[int, int]] = {
     PERFORMANCE_MODE_LOW: (2, 100),
     PERFORMANCE_MODE_MEDIUM: (3, 160),
@@ -76,7 +78,7 @@ def normalize_performance_mode(mode: str) -> str:
         PERFORMANCE_MODE_CUSTOM,
     ):
         return m
-    return PERFORMANCE_MODE_MEDIUM
+    return PERFORMANCE_MODE_HIGH
 
 
 def _get_system_total_memory_mb() -> int:
@@ -113,8 +115,8 @@ def _get_system_total_memory_mb() -> int:
 
 def detect_auto_performance_mode() -> str:
     """
-    根据系统物理内存与 CPU 核心数推荐性能模式。
-    仅在首次初始化（配置中尚无 performance_mode）时由 Config 调用。
+    根据系统物理内存与 CPU 核心数推荐性能模式（保留供手动/诊断调用）。
+    软件默认与首次初始化现固定为高性能，不再自动调用本函数。
     """
     total_mb = _get_system_total_memory_mb()
     cores = os.cpu_count() or 2
@@ -154,6 +156,7 @@ def _base_enabled_sources() -> Dict[str, bool]:
     for key in JIAN_SUB_SOURCE_KEYS:
         sources[key] = False
     sources[JIAN_MASTER_KEY] = False
+    sources[CAPQHT_MASTER_KEY] = False
     sources[WOLFX_MASTER_KEY] = False
     sources[AUX_SOURCES_MASTER_KEY] = True
     sources[EQSC_WS_URL] = False  # 需登录密钥，预设默认关
@@ -175,6 +178,7 @@ def _low_enabled_sources() -> Dict[str, bool]:
     for key in JIAN_SUB_SOURCE_KEYS:
         sources[key] = False
     sources[JIAN_MASTER_KEY] = False
+    sources[CAPQHT_MASTER_KEY] = False
     sources[WOLFX_MASTER_KEY] = False
     sources[AUX_SOURCES_MASTER_KEY] = False
     sources[EQSC_WS_URL] = False
@@ -253,13 +257,13 @@ def _message_fields_low() -> Dict[str, Any]:
         "whews_parse_beijing": False,
         "whews_parse_yunnan": False,
         "whews_parse_ningxia": False,
+        "whews_parse_fujian": False,
         "whews_parse_jma_volcano": False,
         "whews_parse_tsunami": False,
         "whews_parse_ntwc": False,
         "whews_parse_ptwc": False,
         "whews_parse_incois": False,
         "whews_parse_jma_tsunami": False,
-        "whews_parse_cat_tsunami": False,
         "whews_parse_cwa_tsunami": False,
         "whews_parse_early_est": False,
         "whews_parse_cmt_usgs": False,
@@ -267,27 +271,20 @@ def _message_fields_low() -> Dict[str, Any]:
         "whews_parse_cmt_cenc": False,
         "whews_parse_cmt_ingv": False,
         "whews_parse_phivolcs": False,
-        "whews_parse_sgc": False,
         "whews_parse_ga": False,
-        "whews_parse_cenais": False,
         "whews_parse_weatheralarm": False,
         "whews_parse_gsras": False,
-        "whews_parse_bgs": False,
         "whews_parse_ipma": False,
-        "whews_parse_ssn": False,
         "whews_parse_afad": False,
-        "whews_parse_sed": False,
         "whews_parse_noa": False,
-        "whews_parse_scsn": False,
-        "whews_parse_iag": False,
-        "whews_parse_igp": False,
         "whews_parse_nepal": False,
-        "whews_parse_typhoon": False,
         "ali_all_parse_nied": True,
         "ali_all_parse_early_est": True,
         "ali_all_parse_jma_volcano": False,
         "ali_all_parse_bmkg": True,
         "ali_all_parse_cq_eew": True,
+        "ali_all_parse_jma_tsunami": False,
+        "ali_all_parse_jma_special_eq": False,
         # 与主源 JMA 情报互斥；低配仍开 jian/whews JMA 时须关 551，避免 apply 后被 mutex 改写导致与 payload 不一致
         "p2pquake_parse_551": False,
         "p2pquake_parse_552": False,
@@ -336,13 +333,13 @@ def _message_fields_high() -> Dict[str, Any]:
         "whews_parse_beijing": True,
         "whews_parse_yunnan": True,
         "whews_parse_ningxia": True,
+        "whews_parse_fujian": True,
         "whews_parse_jma_volcano": True,
         "whews_parse_tsunami": True,
         "whews_parse_ntwc": True,
         "whews_parse_ptwc": True,
         "whews_parse_incois": True,
         "whews_parse_jma_tsunami": True,
-        "whews_parse_cat_tsunami": True,
         "whews_parse_cwa_tsunami": True,
         "whews_parse_early_est": True,
         "whews_parse_cmt_usgs": True,
@@ -350,28 +347,21 @@ def _message_fields_high() -> Dict[str, Any]:
         "whews_parse_cmt_cenc": True,
         "whews_parse_cmt_ingv": True,
         "whews_parse_phivolcs": True,
-        "whews_parse_sgc": True,
         "whews_parse_ga": True,
-        "whews_parse_cenais": True,
         # 气象互斥：默认主源 Jian，高配保留 jian_parse_weather
         "whews_parse_weatheralarm": False,
         "whews_parse_gsras": True,
-        "whews_parse_bgs": True,
         "whews_parse_ipma": True,
-        "whews_parse_ssn": True,
         "whews_parse_afad": True,
-        "whews_parse_sed": True,
         "whews_parse_noa": True,
-        "whews_parse_scsn": True,
-        "whews_parse_iag": True,
-        "whews_parse_igp": True,
         "whews_parse_nepal": True,
-        "whews_parse_typhoon": False,
         "ali_all_parse_nied": True,
         "ali_all_parse_early_est": True,
         "ali_all_parse_jma_volcano": True,
         "ali_all_parse_bmkg": True,
         "ali_all_parse_cq_eew": True,
+        "ali_all_parse_jma_tsunami": True,
+        "ali_all_parse_jma_special_eq": True,
         "p2pquake_parse_551": False,
         "p2pquake_parse_552": True,
         **_jian_parse_fields(),
@@ -413,11 +403,11 @@ def _gui_fields_medium() -> Dict[str, Any]:
 
 
 def _gui_fields_high() -> Dict[str, Any]:
-    """高性能：OpenGL + 30fps；无 MSAA，轻模糊。"""
+    """高性能：OpenGL + 60fps；无 MSAA，轻模糊。"""
     return {
         "render_backend": "opengl",
         "use_gpu_rendering": True,
-        "target_fps": 30,
+        "target_fps": 60,
         "vsync_enabled": True,
         "toast_notifications_enabled": False,
         "minimize_to_tray": True,
@@ -590,13 +580,13 @@ def _data_source_snapshot(config) -> tuple:
         getattr(mc, "whews_parse_beijing", True),
         getattr(mc, "whews_parse_yunnan", True),
         getattr(mc, "whews_parse_ningxia", True),
+        getattr(mc, "whews_parse_fujian", True),
         getattr(mc, "whews_parse_jma_volcano", True),
         getattr(mc, "whews_parse_tsunami", True),
         getattr(mc, "whews_parse_ntwc", True),
         getattr(mc, "whews_parse_ptwc", True),
         getattr(mc, "whews_parse_incois", True),
         getattr(mc, "whews_parse_jma_tsunami", True),
-        getattr(mc, "whews_parse_cat_tsunami", True),
         getattr(mc, "whews_parse_cwa_tsunami", True),
         getattr(mc, "whews_parse_early_est", True),
         getattr(mc, "whews_parse_cmt_usgs", True),
@@ -604,32 +594,29 @@ def _data_source_snapshot(config) -> tuple:
         getattr(mc, "whews_parse_cmt_cenc", True),
         getattr(mc, "whews_parse_cmt_ingv", True),
         getattr(mc, "whews_parse_phivolcs", True),
-        getattr(mc, "whews_parse_sgc", True),
         getattr(mc, "whews_parse_ga", True),
-        getattr(mc, "whews_parse_cenais", True),
         getattr(mc, "whews_parse_weatheralarm", False),
         getattr(mc, "whews_parse_gsras", True),
-        getattr(mc, "whews_parse_bgs", True),
         getattr(mc, "whews_parse_ipma", True),
-        getattr(mc, "whews_parse_ssn", True),
         getattr(mc, "whews_parse_afad", True),
-        getattr(mc, "whews_parse_sed", True),
         getattr(mc, "whews_parse_noa", True),
-        getattr(mc, "whews_parse_scsn", True),
-        getattr(mc, "whews_parse_iag", True),
-        getattr(mc, "whews_parse_igp", True),
         getattr(mc, "whews_parse_nepal", True),
-        getattr(mc, "whews_parse_typhoon", False),
         getattr(mc, "ali_all_parse_nied", True),
         getattr(mc, "ali_all_parse_early_est", True),
         getattr(mc, "ali_all_parse_jma_volcano", True),
         getattr(mc, "ali_all_parse_bmkg", True),
         getattr(mc, "ali_all_parse_cq_eew", True),
+        getattr(mc, "ali_all_parse_jma_tsunami", True),
+        getattr(mc, "ali_all_parse_jma_special_eq", True),
         getattr(mc, "p2pquake_parse_551", False),
         getattr(mc, "p2pquake_parse_552", True),
         *(
             getattr(mc, flag, True)
             for flag in JIAN_SHORT_TO_PARSE_FLAG.values()
+        ),
+        *(
+            getattr(mc, flag, True)
+            for flag in CAPQHT_SHORT_TO_PARSE_FLAG.values()
         ),
     )
     return (
@@ -705,13 +692,13 @@ def apply_performance_preset(config, mode: str) -> Dict[str, Any]:
             "whews_parse_beijing",
             "whews_parse_yunnan",
             "whews_parse_ningxia",
+            "whews_parse_fujian",
             "whews_parse_jma_volcano",
             "whews_parse_tsunami",
             "whews_parse_ntwc",
             "whews_parse_ptwc",
             "whews_parse_incois",
             "whews_parse_jma_tsunami",
-            "whews_parse_cat_tsunami",
             "whews_parse_cwa_tsunami",
             "whews_parse_early_est",
             "whews_parse_cmt_usgs",
@@ -719,15 +706,15 @@ def apply_performance_preset(config, mode: str) -> Dict[str, Any]:
             "whews_parse_cmt_cenc",
             "whews_parse_cmt_ingv",
             "whews_parse_phivolcs",
-            "whews_parse_sgc",
             "whews_parse_ga",
-            "whews_parse_cenais",
             "whews_parse_weatheralarm",
             "ali_all_parse_nied",
             "ali_all_parse_early_est",
             "ali_all_parse_jma_volcano",
             "ali_all_parse_bmkg",
             "ali_all_parse_cq_eew",
+            "ali_all_parse_jma_tsunami",
+            "ali_all_parse_jma_special_eq",
             "p2pquake_parse_551",
             "p2pquake_parse_552",
             *JIAN_SHORT_TO_PARSE_FLAG.values(),

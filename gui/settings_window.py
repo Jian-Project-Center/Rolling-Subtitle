@@ -42,10 +42,20 @@ from config import (
     WHEWS_HOST_BACKUP,
     DATA_PROVIDER_WHEWS,
     DATA_PROVIDER_JIAN,
+    DATA_PROVIDER_CAPQHT,
+    CAPQHT_MASTER_KEY,
+    CAPQHT_SUB_SOURCE_SPECS,
+    CAPQHT_SHORT_TO_PARSE_FLAG,
     normalize_data_provider,
     wolfx_master_enabled,
     aux_sources_enabled,
     normalize_whews_host,
+    normalize_whews_endpoint_mode,
+    set_whews_endpoint_mode,
+    whews_active_host,
+    WHEWS_ENDPOINT_MODE_AUTO,
+    WHEWS_ENDPOINT_MODE_PRIMARY,
+    WHEWS_ENDPOINT_MODE_BACKUP,
     normalize_jian_endpoint_mode,
     JIAN_ENDPOINT_MODE_AUTO,
     JIAN_ENDPOINT_MODE_PRIMARY,
@@ -66,6 +76,7 @@ from config import (
     PANCAKES_WS_ALL_URL,
     pancakes_master_enabled,
     enforce_weather_source_mutex,
+    sync_weather_source_to_provider,
     enforce_jma_report_mutex,
     MAIN_JMA_REPORT_PARSE_FLAGS,
     P2P_JMA_REPORT_PARSE_FLAG,
@@ -77,6 +88,7 @@ from utils.resource_path import get_executable_path, get_resource_path
 from utils.performance_presets import (
     PERFORMANCE_MODE_CUSTOM,
     PERFORMANCE_MODE_EXTREME,
+    PERFORMANCE_MODE_HIGH,
     PERFORMANCE_MODE_MEDIUM,
     PERFORMANCE_MODE_LABELS,
     PERFORMANCE_MODES,
@@ -793,6 +805,19 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         self._status_refresh_timer.timeout.connect(self._on_status_refresh_tick)
         self.notebook.currentChanged.connect(self._on_settings_tab_changed)
 
+    @staticmethod
+    def _yield_to_main_loop() -> None:
+        """构建重控件时短暂让出事件循环，避免主字幕滚动定时器被饿死。"""
+        try:
+            from PyQt5.QtWidgets import QApplication
+            from PyQt5.QtCore import QEventLoop
+            app = QApplication.instance()
+            if app is not None:
+                # 排除用户输入，降低重入改控件风险；仍派发定时器/绘制
+                app.processEvents(QEventLoop.ExcludeUserInputEvents, 16)
+        except Exception:
+            pass
+
     def _create_secondary_tabs(self) -> None:
         """创建除「外观」外的其余设置标签页（顺序须与索引常量一致）。"""
         self._create_display_tab()
@@ -802,9 +827,66 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         self._create_advanced_tab()
         self._create_about_tab()
 
-    def complete_secondary_tabs(self) -> None:
-        """补齐延后创建的标签页，并完成脏标记绑定。首次 show 后调用。"""
+    def schedule_complete_secondary_tabs(self) -> None:
+        """分帧补齐延后标签页，避免一次建完卡住主窗口滚动。"""
         if self._secondary_tabs_ready:
+            return
+        if getattr(self, "_secondary_tabs_pumping", False):
+            return
+        self._secondary_tab_builders = [
+            self._create_display_tab,
+            self._create_audio_tab,
+            self._create_data_source_tab,
+            self._create_data_source_status_tab,
+            self._create_advanced_tab,
+            self._create_about_tab,
+        ]
+        self._secondary_tab_build_index = 0
+        self._secondary_tabs_pumping = True
+        # 先让外观页完成首帧绘制，再开泵
+        QTimer.singleShot(0, self._pump_one_secondary_tab)
+
+    def _pump_one_secondary_tab(self) -> None:
+        """每次事件循环只建一个次要 Tab。"""
+        try:
+            if self._secondary_tabs_ready:
+                self._secondary_tabs_pumping = False
+                return
+            builders = getattr(self, "_secondary_tab_builders", None) or []
+            idx = int(getattr(self, "_secondary_tab_build_index", 0) or 0)
+            if idx >= len(builders):
+                try:
+                    self._tighten_horizontal_hints()
+                except Exception:
+                    pass
+                self._wire_dirty_tracking()
+                self._secondary_tabs_ready = True
+                self._defer_secondary_tabs = False
+                self._secondary_tabs_pumping = False
+                return
+
+            _begin_defer_widget_styles()
+            try:
+                builders[idx]()
+            finally:
+                if _DEFER_WIDGET_STYLES:
+                    _flush_deferred_widget_styles()
+            self._secondary_tab_build_index = idx + 1
+            # 16ms：给主窗口 PreciseTimer 滚动至少一帧的机会
+            QTimer.singleShot(16, self._pump_one_secondary_tab)
+        except RuntimeError:
+            # 窗口已销毁
+            self._secondary_tabs_pumping = False
+        except Exception as e:
+            logger.error(f"分帧创建设置页失败: {e}", exc_info=True)
+            self._secondary_tabs_pumping = False
+
+    def complete_secondary_tabs(self) -> None:
+        """同步补齐延后标签页（兼容旧调用）；优先请用 schedule_complete_secondary_tabs。"""
+        if self._secondary_tabs_ready:
+            return
+        # 若已在分帧构建，等其完成即可
+        if getattr(self, "_secondary_tabs_pumping", False):
             return
         self.setUpdatesEnabled(False)
         _begin_defer_widget_styles()
@@ -1069,7 +1151,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             ("jian_parse_weather_cb", "jian_parse_weather"),
             ("whews_parse_weatheralarm_cb", "whews_parse_weatheralarm"),
         ]
-        tip = "气象预警全局仅能启用一个数据源（Jian / WeJet / PancakesAPI 互斥）"
+        tip = "气象预警全局仅能启用一个数据源（Jian / WeJet 互斥）；切换主数据源时会一并切换"
         for cb_attr, _flag in specs:
             cb = getattr(self, cb_attr, None)
             if cb is None:
@@ -1230,27 +1312,6 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
                     self.display_vars['custom_text_return_seconds'].setValue(
                         max(1, min(60, ct_sec // 60))
                     )
-                if 'min_report_magnitude' in self.display_vars:
-                    self.display_vars['min_report_magnitude'].setValue(
-                        float(getattr(mc, 'min_report_magnitude', 0) or 0)
-                    )
-                if 'geo_filter_enabled' in self.display_vars:
-                    self.display_vars['geo_filter_enabled'].setChecked(
-                        bool(getattr(mc, 'geo_filter_enabled', False))
-                    )
-                if 'geo_filter_latitude' in self.display_vars:
-                    self.display_vars['geo_filter_latitude'].setValue(
-                        float(getattr(mc, 'geo_filter_latitude', 0.0) or 0.0)
-                    )
-                if 'geo_filter_longitude' in self.display_vars:
-                    self.display_vars['geo_filter_longitude'].setValue(
-                        float(getattr(mc, 'geo_filter_longitude', 0.0) or 0.0)
-                    )
-                if 'geo_filter_radius_km' in self.display_vars:
-                    # QSpinBox 需要 int；配置里可能存成 float
-                    self.display_vars['geo_filter_radius_km'].setValue(
-                        int(float(getattr(mc, 'geo_filter_radius_km', 1000) or 1000))
-                    )
                 if 'weather_region_filter_enabled' in self.display_vars:
                     self.display_vars['weather_region_filter_enabled'].setChecked(
                         bool(getattr(mc, 'weather_region_filter_enabled', False))
@@ -1343,7 +1404,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             if hasattr(self, 'performance_vars') and self.performance_vars:
                 combo = self.performance_vars.get('performance_mode_combo')
                 if combo is not None:
-                    mode = getattr(g, 'performance_mode', 'medium') or 'medium'
+                    mode = getattr(g, 'performance_mode', 'high') or 'high'
                     idx = combo.findData(mode)
                     if idx < 0:
                         idx = combo.findData(PERFORMANCE_MODE_CUSTOM)
@@ -1352,6 +1413,16 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             if hasattr(self, 'source_vars'):
                 for url, cb in self.source_vars.items():
                     cb.setChecked(self.config.enabled_sources.get(url, True))
+            if hasattr(self, "radio_provider_whews") and hasattr(self, "radio_provider_jian"):
+                provider = normalize_data_provider(
+                    getattr(self.config, "data_provider", DATA_PROVIDER_JIAN)
+                )
+                if provider == DATA_PROVIDER_WHEWS:
+                    self.radio_provider_whews.setChecked(True)
+                elif provider == DATA_PROVIDER_CAPQHT and hasattr(self, "radio_provider_capqht"):
+                    self.radio_provider_capqht.setChecked(True)
+                else:
+                    self.radio_provider_jian.setChecked(True)
             if hasattr(self, 'eqsc_login_token_entry'):
                 self.eqsc_login_token_entry.setText(
                     getattr(self.config.ws_config, 'eqsc_login_token', '') or ''
@@ -1390,49 +1461,42 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
                 ('whews_parse_beijing_cb', 'whews_parse_beijing'),
                 ('whews_parse_yunnan_cb', 'whews_parse_yunnan'),
                 ('whews_parse_ningxia_cb', 'whews_parse_ningxia'),
+                ('whews_parse_fujian_cb', 'whews_parse_fujian'),
                 ('whews_parse_tsunami_cb', 'whews_parse_tsunami'),
                 ('whews_parse_ntwc_cb', 'whews_parse_ntwc'),
                 ('whews_parse_ptwc_cb', 'whews_parse_ptwc'),
                 ('whews_parse_incois_cb', 'whews_parse_incois'),
                 ('whews_parse_jma_tsunami_cb', 'whews_parse_jma_tsunami'),
-                ('whews_parse_cat_tsunami_cb', 'whews_parse_cat_tsunami'),
                 ('whews_parse_cwa_tsunami_cb', 'whews_parse_cwa_tsunami'),
                 ('whews_parse_phivolcs_cb', 'whews_parse_phivolcs'),
-                ('whews_parse_sgc_cb', 'whews_parse_sgc'),
                 ('whews_parse_ga_cb', 'whews_parse_ga'),
-                ('whews_parse_cenais_cb', 'whews_parse_cenais'),
                 ('whews_parse_gsras_cb', 'whews_parse_gsras'),
-                ('whews_parse_bgs_cb', 'whews_parse_bgs'),
                 ('whews_parse_ipma_cb', 'whews_parse_ipma'),
-                ('whews_parse_ssn_cb', 'whews_parse_ssn'),
                 ('whews_parse_afad_cb', 'whews_parse_afad'),
-                ('whews_parse_sed_cb', 'whews_parse_sed'),
                 ('whews_parse_noa_cb', 'whews_parse_noa'),
-                ('whews_parse_scsn_cb', 'whews_parse_scsn'),
-                ('whews_parse_iag_cb', 'whews_parse_iag'),
-                ('whews_parse_igp_cb', 'whews_parse_igp'),
                 ('whews_parse_nepal_cb', 'whews_parse_nepal'),
                 ('whews_parse_cmt_usgs_cb', 'whews_parse_cmt_usgs'),
                 ('whews_parse_cmt_emsc_cb', 'whews_parse_cmt_emsc'),
                 ('whews_parse_cmt_cenc_cb', 'whews_parse_cmt_cenc'),
                 ('whews_parse_cmt_ingv_cb', 'whews_parse_cmt_ingv'),
-                ('whews_parse_typhoon_cb', 'whews_parse_typhoon'),
                 ('whews_parse_cenc_int_cb', 'whews_parse_cenc_int'),
                 ('whews_parse_cmt_gfz_cb', 'whews_parse_cmt_gfz'),
                 ('whews_parse_funvisis_cb', 'whews_parse_funvisis'),
                 ('whews_parse_cheji_cb', 'whews_parse_cheji'),
                 ('whews_parse_nea_cb', 'whews_parse_nea'),
-                ('whews_parse_jma_okiai_cb', 'whews_parse_jma_okiai'),
                 ('whews_parse_weatheralarm_cb', 'whews_parse_weatheralarm'),
             ]:
                 cb = getattr(self, attr, None)
                 if cb is not None:
                     # 气象/台风默认关，与 MessageConfig 一致
                     _def = cfg_name not in (
-                        'whews_parse_typhoon',
                         'whews_parse_weatheralarm',
                     )
                     cb.setChecked(getattr(mc, cfg_name, _def))
+            for flag in CAPQHT_SHORT_TO_PARSE_FLAG.values():
+                cb = getattr(self, f"{flag}_cb", None)
+                if cb is not None:
+                    cb.setChecked(getattr(mc, flag, True))
             if hasattr(self, 'ali_all_parse_nied_cb'):
                 self.ali_all_parse_nied_cb.setChecked(getattr(mc, 'ali_all_parse_nied', True))
             if hasattr(self, 'ali_all_parse_early_est_cb'):
@@ -1443,6 +1507,14 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
                 self.ali_all_parse_bmkg_cb.setChecked(getattr(mc, 'ali_all_parse_bmkg', True))
             if hasattr(self, 'ali_all_parse_cq_eew_cb'):
                 self.ali_all_parse_cq_eew_cb.setChecked(getattr(mc, 'ali_all_parse_cq_eew', True))
+            if hasattr(self, 'ali_all_parse_jma_tsunami_cb'):
+                self.ali_all_parse_jma_tsunami_cb.setChecked(
+                    getattr(mc, 'ali_all_parse_jma_tsunami', True)
+                )
+            if hasattr(self, 'ali_all_parse_jma_special_eq_cb'):
+                self.ali_all_parse_jma_special_eq_cb.setChecked(
+                    getattr(mc, 'ali_all_parse_jma_special_eq', True)
+                )
             if hasattr(self, 'p2pquake_parse_551_cb'):
                 self.p2pquake_parse_551_cb.setChecked(getattr(mc, 'p2pquake_parse_551', False))
             if hasattr(self, 'p2pquake_parse_552_cb'):
@@ -1913,8 +1985,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         overlay_row.addWidget(overlay_value)
         group_bg_layout.addLayout(overlay_row)
 
-        bg_hint = QLabel("上传后裁切，再调模糊与遮罩（与整窗透明度独立）。")
-        bg_hint.setToolTip("裁切比例随字幕窗口；液态玻璃效果与整窗不透明度相互独立。")
+        bg_hint = QLabel("上传后可裁切，并调节模糊与遮罩。")
         _set_widget_style(bg_hint, STYLE_HINT)
         bg_hint.setWordWrap(True)
         group_bg_layout.addWidget(bg_hint)
@@ -1941,7 +2012,6 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         watermark_text_row.addWidget(watermark_edit, 1)
         block_wm_layout.addLayout(watermark_text_row)
         wm_hint = QLabel("可单独设置水印字体、字号与位置。")
-        wm_hint.setToolTip("自动字号按主字体大小缩放。")
         _set_widget_style(wm_hint, STYLE_HINT)
         wm_hint.setWordWrap(True)
         wm_hint.setMinimumWidth(0)
@@ -2147,7 +2217,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         timezone_combo.setMinimumContentsLength(6)
         timezone_combo.setMinimumWidth(140)
         timezone_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        timezone_hint = QLabel("修改时区后立即生效（新消息按新时区显示）。")
+        timezone_hint = QLabel("修改后立即生效。")
         _set_widget_style(timezone_hint, STYLE_HINT)
         timezone_hint.setWordWrap(True)
         timezone_hint.setMinimumWidth(0)
@@ -2246,80 +2316,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         gf_layout.setContentsMargins(*GROUP_MARGINS)
         gf_layout.setSpacing(8)
 
-        min_report_mag_row = QHBoxLayout()
-        min_report_mag_row.setSpacing(6)
-        min_report_mag_label = QLabel("速报最低震级：")
-        min_report_mag_label.setToolTip(
-            "仅过滤地震速报。0 表示不限制。\n"
-            "预警、气象、海啸、台风、火山不受此阈值约束。"
-        )
-        _set_widget_style(min_report_mag_label, STYLE_LABEL)
-        min_report_mag_spin = QDoubleSpinBox()
-        min_report_mag_spin.setRange(0.0, 10.0)
-        min_report_mag_spin.setDecimals(1)
-        min_report_mag_spin.setSingleStep(0.1)
-        min_report_mag_spin.setValue(float(getattr(mc, 'min_report_magnitude', 0) or 0))
-        min_report_mag_spin.setSuffix(" M")
-        min_report_mag_spin.setToolTip(min_report_mag_label.toolTip())
-        _set_widget_style(min_report_mag_spin, STYLE_SPINBOX)
-        min_report_mag_spin.setFixedWidth(110)
-        min_report_mag_row.addWidget(min_report_mag_label)
-        min_report_mag_row.addWidget(min_report_mag_spin)
-        min_report_mag_row.addStretch(1)
-        gf_layout.addLayout(min_report_mag_row)
-
-        geo_filter_cb = QCheckBox("关注区域过滤")
-        geo_filter_cb.setChecked(getattr(mc, 'geo_filter_enabled', False))
-        _set_widget_style(geo_filter_cb, STYLE_CHECKBOX)
-        geo_filter_cb.setToolTip(
-            "开启后仅显示圆心半径内的地震速报与预警。\n"
-            "气象预警请用下方「气象地区过滤」；海啸/台风不套用此圆。"
-        )
-        gf_layout.addWidget(geo_filter_cb)
-
-        geo_lat_row = QHBoxLayout()
-        geo_lat_row.setContentsMargins(18, 0, 0, 0)
-        geo_lat_row.setSpacing(6)
-        geo_lat_label = QLabel("圆心纬度：")
-        _set_widget_style(geo_lat_label, STYLE_LABEL)
-        geo_lat_spin = QDoubleSpinBox()
-        geo_lat_spin.setRange(-90, 90)
-        geo_lat_spin.setDecimals(4)
-        geo_lat_spin.setValue(float(getattr(mc, 'geo_filter_latitude', 39.9042)))
-        _set_widget_style(geo_lat_spin, STYLE_SPINBOX)
-        geo_lat_spin.setMinimumWidth(100)
-        geo_lat_spin.setMaximumWidth(120)
-        geo_lon_label = QLabel("经度：")
-        _set_widget_style(geo_lon_label, STYLE_LABEL)
-        geo_lon_spin = QDoubleSpinBox()
-        geo_lon_spin.setRange(-180, 180)
-        geo_lon_spin.setDecimals(4)
-        geo_lon_spin.setValue(float(getattr(mc, 'geo_filter_longitude', 116.4074)))
-        _set_widget_style(geo_lon_spin, STYLE_SPINBOX)
-        geo_lon_spin.setMinimumWidth(100)
-        geo_lon_spin.setMaximumWidth(120)
-        geo_lat_row.addWidget(geo_lat_label)
-        geo_lat_row.addWidget(geo_lat_spin)
-        geo_lat_row.addWidget(geo_lon_label)
-        geo_lat_row.addWidget(geo_lon_spin)
-        geo_lat_row.addStretch(1)
-        gf_layout.addLayout(geo_lat_row)
-
-        geo_radius_row = QHBoxLayout()
-        geo_radius_row.setContentsMargins(18, 0, 0, 0)
-        geo_radius_row.setSpacing(6)
-        geo_radius_label = QLabel("半径 km：")
-        _set_widget_style(geo_radius_label, STYLE_LABEL)
-        geo_radius_spin = QSpinBox()
-        geo_radius_spin.setRange(1, 20000)
-        geo_radius_spin.setValue(int(getattr(mc, 'geo_filter_radius_km', 1000)))
-        _set_widget_style(geo_radius_spin, STYLE_SPINBOX)
-        geo_radius_spin.setMinimumWidth(90)
-        geo_radius_spin.setMaximumWidth(110)
-        geo_radius_row.addWidget(geo_radius_label)
-        geo_radius_row.addWidget(geo_radius_spin)
-        geo_radius_row.addStretch(1)
-        gf_layout.addLayout(geo_radius_row)
+        # 速报最低震级 / 关注区域过滤已移除
 
         weather_region_cb = QCheckBox("气象地区过滤")
         weather_region_cb.setChecked(bool(getattr(mc, 'weather_region_filter_enabled', False)))
@@ -2400,17 +2397,17 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         performance_mode_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         for mode_id in PERFORMANCE_MODES:
             performance_mode_combo.addItem(PERFORMANCE_MODE_LABELS[mode_id], mode_id)
-        current_mode = getattr(self.config.gui_config, "performance_mode", "medium") or "medium"
+        current_mode = getattr(self.config.gui_config, "performance_mode", "high") or "high"
         mode_index = performance_mode_combo.findData(current_mode)
         if mode_index < 0:
-            mode_index = performance_mode_combo.findData(PERFORMANCE_MODE_MEDIUM)
+            mode_index = performance_mode_combo.findData(PERFORMANCE_MODE_HIGH)
         performance_mode_combo.setCurrentIndex(max(0, mode_index))
         performance_mode_combo.setToolTip(
             "低性能：约 CPU≤2%、RSS≤100MB，30fps CPU 渲染；\n"
             "中性能：约 CPU≤3%、RSS≤160MB，30fps CPU 渲染；\n"
-            "高性能：约 CPU≤4%、RSS≤210MB，30fps OpenGL；\n"
+            "高性能：约 CPU≤4%、RSS≤210MB，60fps OpenGL（软件默认）；\n"
             "极致：约 CPU≤5%、RSS≤220MB，60fps OpenGL。\n"
-            "优先保证滚动刷新流畅不卡顿。首次启动按本机自动匹配。"
+            "优先保证滚动刷新流畅不卡顿。"
         )
         apply_preset_btn = QPushButton("应用性能模式")
         _set_widget_style(apply_preset_btn, STYLE_SECONDARY_BTN)
@@ -2420,8 +2417,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         preset_row.addWidget(performance_mode_combo, 1)
         preset_row.addWidget(apply_preset_btn)
         block3_layout.addLayout(preset_row)
-        preset_hint = QLabel("切换后覆盖渲染、数据源与告警等设置，立即生效。")
-        preset_hint.setToolTip("会覆盖相关设置；预警显示能力保留，应用后热重载。")
+        preset_hint = QLabel("切换后立即应用对应性能与显示设置。")
         preset_hint.setWordWrap(True)
         _set_widget_style(preset_hint, STYLE_HINT)
         block3_layout.addWidget(preset_hint)
@@ -2551,12 +2547,11 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             bool(getattr(mc, "disable_warning_expiry_for_test", False))
         )
         self.disable_warning_expiry_test_cb.setToolTip(
-            "开启后：不按发震时间丢弃入队预警；缓冲区也不按发震时间或展示宽限移出预警。"
-            "便于用历史报文测试告警条与分阶段文案。"
+            "开启后不过滤过期预警，便于用历史数据测试显示效果。"
         )
         _set_widget_style(self.disable_warning_expiry_test_cb, STYLE_CHECKBOX)
         block_alert_update_layout.addWidget(self.disable_warning_expiry_test_cb)
-        alert_hint = QLabel("保存后立即生效，无需重启。")
+        alert_hint = QLabel("保存后立即生效。")
         _set_widget_style(alert_hint, STYLE_HINT)
         block_alert_update_layout.addWidget(alert_hint)
         group_alert_layout = QVBoxLayout(group_alert)
@@ -2619,8 +2614,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         block5_layout = QVBoxLayout(block5)
         block5_layout.setContentsMargins(0, 0, 0, 0)
         block5_layout.setSpacing(6)
-        custom_hint = QLabel("数据源选「自定义文本」后，非预警时显示此处内容。")
-        custom_hint.setToolTip("修改并保存后立即生效，无需重启。")
+        custom_hint = QLabel("选择「自定义文本」后，非预警时显示此处内容。")
         _set_widget_style(custom_hint, STYLE_HINT)
         custom_hint.setWordWrap(True)
         custom_hint.setMaximumWidth(360)
@@ -2649,11 +2643,6 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             'borderless': borderless_cb,
             'minimize_to_tray': minimize_tray_cb,
             'toast_notifications_enabled': toast_notify_cb,
-            'min_report_magnitude': min_report_mag_spin,
-            'geo_filter_enabled': geo_filter_cb,
-            'geo_filter_latitude': geo_lat_spin,
-            'geo_filter_longitude': geo_lon_spin,
-            'geo_filter_radius_km': geo_radius_spin,
             'weather_region_filter_enabled': weather_region_cb,
             'weather_region_filter': weather_region_edit,
             'weather_level_filter': weather_level_combo,
@@ -2788,10 +2777,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         mode_layout = QVBoxLayout(mode_group)
         mode_layout.setContentsMargins(*GROUP_MARGINS)
         mode_layout.setSpacing(4)
-        mode_hint = QLabel(
-            "有感/强震内置音已移除。通用预警/速报反馈为 TTS；"
-            "NHK 一级新闻铃与 JMA 警報音可单独启用。"
-        )
+        mode_hint = QLabel("通用预警/速报使用语音播报；NHK 与 JMA 警报音可单独开启。")
         _set_widget_style(mode_hint, STYLE_HINT)
         mode_hint.setWordWrap(True)
         mode_layout.addWidget(mode_hint)
@@ -2909,7 +2895,6 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         nhk_title_lbl = QLabel("NHK 一级新闻铃")
         _set_widget_style(nhk_title_lbl, STYLE_SECTION_TITLE)
         nhk_desc_lbl = QLabel("仅地震情报，震度 6 弱及以上时播放。")
-        nhk_desc_lbl.setToolTip("不含地震预警；与 JMA 警报音无关。")
         _set_widget_style(nhk_desc_lbl, STYLE_HINT)
         nhk_desc_lbl.setWordWrap(True)
         nhk_outer.addWidget(nhk_title_lbl)
@@ -2945,8 +2930,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         jma_eew_outer.setSpacing(8)
         jma_eew_title_lbl = QLabel("JMA 紧急地震速报警报音")
         _set_widget_style(jma_eew_title_lbl, STYLE_SECTION_TITLE)
-        jma_eew_desc_lbl = QLabel("予报升为警报时播放（含首报即为警报）。")
-        jma_eew_desc_lbl.setToolTip("与 NHK 一级新闻铃无关；一级新闻铃仅用于地震情报。")
+        jma_eew_desc_lbl = QLabel("预报升为警报时播放（含首报即为警报）。")
         _set_widget_style(jma_eew_desc_lbl, STYLE_HINT)
         jma_eew_desc_lbl.setWordWrap(True)
         jma_eew_outer.addWidget(jma_eew_title_lbl)
@@ -2980,8 +2964,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         tts_outer = QVBoxLayout(tts_group)
         tts_outer.setContentsMargins(*GROUP_MARGINS)
         tts_outer.setSpacing(6)
-        tts_hint = QLabel("预警/速报精简朗读；气象/海啸与字幕一致。")
-        tts_hint.setToolTip("需 Windows 10+ 且中文语音包。气象/海啸不含左侧图标。")
+        tts_hint = QLabel("预警与速报精简朗读；气象、海啸与字幕一致。")
         _set_widget_style(tts_hint, STYLE_HINT)
         tts_hint.setWordWrap(True)
         tts_outer.addWidget(tts_hint)
@@ -3089,8 +3072,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             "地震预警不受此间隔限制；地震速报按同事件去重，不使用此间隔。"
         )
         tts_outer.addWidget(_form_row("最短间隔", tts_cooldown_spin, tts_group))
-        tts_cooldown_hint = QLabel("最短间隔仅作用于气象/海啸。")
-        tts_cooldown_hint.setToolTip("预警更新报即朗读；速报按同事件去重（CENC 自动/正式测定分别朗读）。")
+        tts_cooldown_hint = QLabel("最短间隔仅作用于气象与海啸。")
         _set_widget_style(tts_cooldown_hint, STYLE_HINT)
         tts_cooldown_hint.setWordWrap(True)
         tts_cooldown_hint_row = QWidget()
@@ -3256,7 +3238,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             show_warning(self, "错误", "音频设置保存失败")
 
     def _create_data_source_tab(self):
-        """创建数据源设置标签页（主数据源二选一 + 全局辅助源）。"""
+        """创建数据源设置标签页（主数据源三选一 + 全局辅助源）。"""
         scroll_area = _FittingScrollArea()
         scrollable_widget = QWidget()
         _prepare_scroll_body(scrollable_widget)
@@ -3269,7 +3251,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         ]
         jian_sources = list(JIAN_SUB_SOURCE_SPECS)
 
-        # 顶部：主数据源二选一
+        # 顶部：主数据源三选一
         group_provider = QGroupBox("主数据源")
         _prep_groupbox(group_provider)
         gp_layout = QVBoxLayout(group_provider)
@@ -3280,22 +3262,21 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         self.data_provider_group = QButtonGroup(self)
         self.radio_provider_whews = QRadioButton("WeJet")
         self.radio_provider_jian = QRadioButton("Jian Project")
-        for rb in (self.radio_provider_whews, self.radio_provider_jian):
+        self.radio_provider_capqht = QRadioButton("CAPQHT")
+        for rb in (self.radio_provider_whews, self.radio_provider_jian, self.radio_provider_capqht):
             _set_widget_style(rb, STYLE_PROVIDER_RADIO)
             provider_row.addWidget(rb)
         self.data_provider_group.addButton(self.radio_provider_whews, 0)
         self.data_provider_group.addButton(self.radio_provider_jian, 1)
+        self.data_provider_group.addButton(self.radio_provider_capqht, 2)
         provider_row.addStretch()
         gp_layout.addLayout(provider_row)
-        provider_hint = QLabel("二者择一；选中并保存后启用该主源连接，并清空缓冲重连。")
-        provider_hint.setToolTip(
-            "保存后仅连接当前主提供者。"
-            "Wolfx / EQSC / P2PQuake / PancakesAPI 为辅助源；可用总开关整体启停。"
-        )
+        provider_hint = QLabel("保存后切换主数据源并重新连接。")
         _set_widget_style(provider_hint, STYLE_HINT)
         provider_hint.setWordWrap(True)
         gp_layout.addWidget(provider_hint)
         scroll_layout.addWidget(group_provider)
+        self._yield_to_main_loop()
 
         # ---------- WeJet 面板 ----------
         self.ds_panel_whews = QWidget()
@@ -3311,81 +3292,44 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         wh_layout = QVBoxLayout(group_whews)
         wh_layout.setContentsMargins(*GROUP_MARGINS)
         wh_layout.setSpacing(GROUP_SPACING)
-        wh_apply_hint = QLabel(
-            '需 WAuth 令牌。推荐「统一登录」，或'
-            '<a href="https://auth.beecld.com/login?redirect=%2Fprofile" style="color: #3B82F6;">个人中心</a>'
-            '复制 wat_ 令牌。'
-        )
-        wh_apply_hint.setOpenExternalLinks(True)
-        _set_widget_style(wh_apply_hint, STYLE_HINT)
-        wh_apply_hint.setWordWrap(True)
-        wh_layout.addWidget(wh_apply_hint)
-        wh_hint = QLabel("填写令牌后保存生效；子源由下方勾选控制。")
-        wh_hint.setToolTip("主数据源选中 WeJet 并保存后建连；建连后 5 秒内以纯文本发送令牌。JMA 预警/情报请用下方 P2PQuake。")
+        wh_hint = QLabel("公开接入，无需登录；保存后连接，下方勾选各情报源。")
         _set_widget_style(wh_hint, STYLE_HINT)
         wh_hint.setWordWrap(True)
         wh_layout.addWidget(wh_hint)
 
+        ep_label = QLabel("服务器选择：")
+        _set_widget_style(ep_label, STYLE_LABEL)
+        wh_layout.addWidget(ep_label)
         host_row = QHBoxLayout()
         host_row.setSpacing(16)
-        host_label = QLabel("API 主机：")
-        _set_widget_style(host_label, STYLE_LABEL)
-        host_row.addWidget(host_label)
-        self.whews_host_group = QButtonGroup(self)
-        self.radio_whews_host_primary = QRadioButton("国内站（推荐）")
-        self.radio_whews_host_backup = QRadioButton("国外站")
-        self.radio_whews_host_primary.setToolTip(
-            f"{WHEWS_HOST_PRIMARY}：默认国内；/ws/all 含 CEA / CEA-PR，无二次鉴权"
+        self.whews_endpoint_group = QButtonGroup(self)
+        self.radio_whews_ep_auto = QRadioButton("自动切换")
+        self.radio_whews_ep_primary = QRadioButton("主服务器")
+        self.radio_whews_ep_backup = QRadioButton("备服务器")
+        self.radio_whews_ep_auto.setToolTip(
+            f"优先 {WHEWS_HOST_PRIMARY}；连续失败后切到 {WHEWS_HOST_BACKUP}"
         )
-        self.radio_whews_host_backup.setToolTip(
-            f"{WHEWS_HOST_BACKUP}：国外备用；/ws/all 同样含 CEA / CEA-PR"
-        )
-        for rb in (self.radio_whews_host_primary, self.radio_whews_host_backup):
-            _set_widget_style(rb, STYLE_RADIO)
+        self.radio_whews_ep_primary.setToolTip(WHEWS_HOST_PRIMARY)
+        self.radio_whews_ep_backup.setToolTip(WHEWS_HOST_BACKUP)
+        for i, rb in enumerate(
+            (self.radio_whews_ep_auto, self.radio_whews_ep_primary, self.radio_whews_ep_backup)
+        ):
+            _set_widget_style(rb, STYLE_CHECKBOX_SOURCE)
+            self.whews_endpoint_group.addButton(rb, i)
             host_row.addWidget(rb)
-        self.whews_host_group.addButton(self.radio_whews_host_primary, 0)
-        self.whews_host_group.addButton(self.radio_whews_host_backup, 1)
+            rb.toggled.connect(lambda *_: self._mark_settings_dirty())
         host_row.addStretch()
         wh_layout.addLayout(host_row)
-        cur_host = normalize_whews_host(getattr(self.config.ws_config, "whews_host", WHEWS_HOST_PRIMARY))
-        if cur_host == WHEWS_HOST_BACKUP:
-            self.radio_whews_host_backup.setChecked(True)
+        cur_ep = normalize_whews_endpoint_mode(
+            getattr(self.config.ws_config, "whews_endpoint_mode", WHEWS_ENDPOINT_MODE_AUTO)
+        )
+        if cur_ep == WHEWS_ENDPOINT_MODE_PRIMARY:
+            self.radio_whews_ep_primary.setChecked(True)
+        elif cur_ep == WHEWS_ENDPOINT_MODE_BACKUP:
+            self.radio_whews_ep_backup.setChecked(True)
         else:
-            self.radio_whews_host_primary.setChecked(True)
+            self.radio_whews_ep_auto.setChecked(True)
 
-        token_label = QLabel("WeJet 令牌：")
-        _set_widget_style(token_label, STYLE_LABEL)
-        wh_layout.addWidget(token_label)
-        self.whews_token_entry = QLineEdit()
-        self.whews_token_entry.setPlaceholderText("wat_ 开头的令牌")
-        self.whews_token_entry.setEchoMode(QLineEdit.Password)
-        self.whews_token_entry.setText(getattr(self.config.ws_config, "whews_token", "") or "")
-        _set_widget_style(self.whews_token_entry, STYLE_LINEEDIT)
-        self.whews_token_entry.setToolTip("建连后以纯文本首帧发送；5 秒内未发送则断开；鉴权失败关闭码 4401")
-        wh_layout.addWidget(self.whews_token_entry)
-
-        login_row = QHBoxLayout()
-        login_row.setSpacing(8)
-        self.whews_login_btn = QPushButton("WeJet 统一登录")
-        _set_widget_style(self.whews_login_btn, STYLE_SECONDARY_BTN)
-        self.whews_login_btn.setToolTip(
-            "打开浏览器完成 WAuth 登录，自动写入本应用专用 wat_ 令牌。"
-            "开发者后台须登记回调：http://127.0.0.1:18765/callback"
-        )
-        self.whews_login_btn.clicked.connect(self._on_whews_unified_login)
-        login_row.addWidget(self.whews_login_btn)
-        self.whews_login_status = QLabel("")
-        _set_widget_style(self.whews_login_status, STYLE_HINT)
-        self.whews_login_status.setWordWrap(True)
-        login_row.addWidget(self.whews_login_status, 1)
-        wh_layout.addLayout(login_row)
-
-        cea_hint = QLabel(
-            "CEA / CEA-PR 已随 /ws/all 推送，无需二次 App 鉴权；主机默认国内站，国外站为辅。"
-        )
-        cea_hint.setWordWrap(True)
-        _set_widget_style(cea_hint, STYLE_HINT)
-        wh_layout.addWidget(cea_hint)
         self.whews_cea_auth_status_label = QLabel("")
         self.whews_cea_auth_status_label.setVisible(False)
 
@@ -3397,9 +3341,9 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             status_label = QLabel("未解析")
             _set_widget_style(status_label, STYLE_STATUS_NEUTRAL)
             status_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            status_label.setToolTip("解析状态：本会话已解析到该源数据（含 initial_all；过期未上屏也算） / 尚未解析")
+            status_label.setToolTip("解析状态：本会话已收到该源数据 / 尚未收到")
             self.source_parse_labels[cfg_name] = status_label
-            self.source_status_texts[cfg_name] = ("已解析", "未解析", "解析状态：本会话已解析到该源数据（含 initial_all；过期未上屏也算） / 尚未解析")
+            self.source_status_texts[cfg_name] = ("已解析", "未解析", "解析状态：本会话已收到该源数据 / 尚未收到")
             row = QHBoxLayout()
             row.addWidget(cb)
             row.addStretch()
@@ -3424,7 +3368,6 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         self.whews_parse_ptwc_cb = _wh_cb("whews_parse_ptwc", "太平洋海啸预警中心 (PTWC)")
         self.whews_parse_incois_cb = _wh_cb("whews_parse_incois", "印度海啸早期预警中心 (INCOIS)")
         self.whews_parse_jma_tsunami_cb = _wh_cb("whews_parse_jma_tsunami", "日本气象厅海啸预警")
-        self.whews_parse_cat_tsunami_cb = _wh_cb("whews_parse_cat_tsunami", "墨西哥海啸预警中心 (CAT)")
         self.whews_parse_cwa_tsunami_cb = _wh_cb("whews_parse_cwa_tsunami", "台湾气象署海啸信息")
         self.whews_parse_cenc_cb = _wh_cb("whews_parse_cenc", "中国地震台网中心")
         self.whews_parse_cwa_cb = _wh_cb("whews_parse_cwa", "台湾气象署速报")
@@ -3442,19 +3385,11 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         self.whews_parse_ingv_cb = _wh_cb("whews_parse_ingv", "INGV 意大利地震速报")
         self.whews_parse_mmd_cb = _wh_cb("whews_parse_mmd", "马来西亚气象局速报")
         self.whews_parse_phivolcs_cb = _wh_cb("whews_parse_phivolcs", "菲律宾火山地震研究所速报")
-        self.whews_parse_sgc_cb = _wh_cb("whews_parse_sgc", "哥伦比亚地质服务局速报")
         self.whews_parse_ga_cb = _wh_cb("whews_parse_ga", "澳大利亚地球科学局速报")
-        self.whews_parse_cenais_cb = _wh_cb("whews_parse_cenais", "古巴国家地震研究中心速报")
         self.whews_parse_gsras_cb = _wh_cb("whews_parse_gsras", "希腊地震研究与监测中心速报")
-        self.whews_parse_bgs_cb = _wh_cb("whews_parse_bgs", "英国地质调查局速报")
         self.whews_parse_ipma_cb = _wh_cb("whews_parse_ipma", "葡萄牙海洋与大气研究所速报")
-        self.whews_parse_ssn_cb = _wh_cb("whews_parse_ssn", "墨西哥国家地震局速报")
         self.whews_parse_afad_cb = _wh_cb("whews_parse_afad", "土耳其灾害和应急管理总局速报")
-        self.whews_parse_sed_cb = _wh_cb("whews_parse_sed", "瑞士地震局速报")
         self.whews_parse_noa_cb = _wh_cb("whews_parse_noa", "挪威地震阵列速报")
-        self.whews_parse_scsn_cb = _wh_cb("whews_parse_scsn", "南加州地震网络速报")
-        self.whews_parse_iag_cb = _wh_cb("whews_parse_iag", "阿根廷国家地震研究所速报")
-        self.whews_parse_igp_cb = _wh_cb("whews_parse_igp", "秘鲁地质矿产与金属研究所速报")
         self.whews_parse_nepal_cb = _wh_cb("whews_parse_nepal", "尼泊尔地震局速报")
         self.whews_parse_cmt_usgs_cb = _wh_cb("whews_parse_cmt_usgs", "USGS 矩心矩张量解")
         self.whews_parse_cmt_emsc_cb = _wh_cb("whews_parse_cmt_emsc", "EMSC 矩心矩张量解")
@@ -3475,18 +3410,14 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         self.whews_parse_nea_cb = _wh_cb(
             "whews_parse_nea", "新加坡 NEA"
         )
-        self.whews_parse_jma_okiai_cb = _wh_cb(
-            "whews_parse_jma_okiai", "JMA 冲合海啸观测"
-        )
-        self.whews_parse_typhoon_cb = _wh_cb(
-            "whews_parse_typhoon", "台风实况（/ws/typhoon）", default=False
-        )
         self.whews_parse_beijing_cb = _wh_cb("whews_parse_beijing", "北京地震局速报")
         self.whews_parse_yunnan_cb = _wh_cb("whews_parse_yunnan", "云南地震局速报")
         self.whews_parse_ningxia_cb = _wh_cb("whews_parse_ningxia", "宁夏地震局速报")
+        self.whews_parse_fujian_cb = _wh_cb("whews_parse_fujian", "福建地震局速报")
 
         wh_panel_layout.addWidget(group_whews)
         scroll_layout.addWidget(self.ds_panel_whews)
+        self._yield_to_main_loop()
 
         # ---------- Jian Project 面板 ----------
         self.ds_panel_jian = QWidget()
@@ -3503,24 +3434,23 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         gj_main_layout.setContentsMargins(*GROUP_MARGINS)
         gj_main_layout.setSpacing(GROUP_SPACING)
         jian_apply_hint = QLabel(
-            '公开 WebSocket 需鉴权。在 '
+            '需登录后使用。请在 '
             '<a href="https://auth.sismotide.top/" style="color: #3B82F6;">auth.sismotide.top</a>'
-            ' 用 QQ 邮箱申请，将邮件内 <b>lk_</b> 登录密钥（约 5 分钟、用后作废）粘贴下方并点「连接」；'
-            '软件换取 <b>rt_</b> 长期 Token（约 180 天）并写入本地，之后建连自动用它换访问令牌。'
-            ' 文档：<a href="https://api.sismotide.top/api/#auth" style="color: #3B82F6;">连接鉴权</a>'
+            ' 用邮箱申请密钥，粘贴下方并点「连接」。'
+            ' 说明：<a href="https://api.sismotide.top/api/#auth" style="color: #3B82F6;">连接鉴权</a>'
         )
         jian_apply_hint.setOpenExternalLinks(True)
         _set_widget_style(jian_apply_hint, STYLE_HINT)
         jian_apply_hint.setWordWrap(True)
         gj_main_layout.addWidget(jian_apply_hint)
 
-        jian_token_label = QLabel("Jian 登录密钥（lk_）：")
+        jian_token_label = QLabel("登录密钥：")
         _set_widget_style(jian_token_label, STYLE_LABEL)
         gj_main_layout.addWidget(jian_token_label)
         jian_token_row = QHBoxLayout()
         jian_token_row.setSpacing(8)
         self.jian_login_token_entry = QLineEdit()
-        self.jian_login_token_entry.setPlaceholderText("粘贴邮件内 lk_… 后点连接（用后作废）")
+        self.jian_login_token_entry.setPlaceholderText("粘贴邮件中的登录密钥后点连接")
         self.jian_login_token_entry.setEchoMode(QLineEdit.Password)
         # 已保存长期 Token 时输入框留空，避免误把用过的 lk_ 再提交
         _saved_rt = (getattr(self.config.ws_config, "jian_refresh_token", "") or "").strip()
@@ -3528,7 +3458,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         self.jian_login_token_entry.setText("" if _saved_rt else _saved_lk)
         _set_widget_style(self.jian_login_token_entry, STYLE_LINEEDIT)
         self.jian_login_token_entry.setToolTip(
-            "仅填邮件登录密钥 lk_；点「连接」后换取 rt_ 并本地保存约 180 天，无需每次收邮件"
+            "粘贴邮件中的登录密钥，点「连接」后即可长期使用"
         )
         self.jian_login_token_entry.textChanged.connect(
             lambda *_: self._mark_settings_dirty()
@@ -3536,12 +3466,12 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         jian_token_row.addWidget(self.jian_login_token_entry, 1)
         self.jian_auth_btn = QPushButton("连接")
         _set_widget_style(self.jian_auth_btn, STYLE_SECONDARY_BTN)
-        self.jian_auth_btn.setToolTip("用 lk_ 换取并保存 180 天长期 Token；已保存时可点此验证")
+        self.jian_auth_btn.setToolTip("用登录密钥完成连接；已保存时可点此验证")
         self.jian_auth_btn.clicked.connect(self._on_jian_auth_test_clicked)
         jian_token_row.addWidget(self.jian_auth_btn)
         self.jian_clear_token_btn = QPushButton("清除")
         _set_widget_style(self.jian_clear_token_btn, STYLE_SECONDARY_BTN)
-        self.jian_clear_token_btn.setToolTip("清除本地保存的长期 Token，需重新用邮件 lk_ 换票")
+        self.jian_clear_token_btn.setToolTip("清除本地登录信息，需重新连接")
         self.jian_clear_token_btn.clicked.connect(self._on_jian_clear_tokens_clicked)
         jian_token_row.addWidget(self.jian_clear_token_btn)
         gj_main_layout.addLayout(jian_token_row)
@@ -3607,6 +3537,56 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             setattr(self, f"{flag}_cb", _jian_cb(flag, label))
         jp_panel_layout.addWidget(group_jian_main)
         scroll_layout.addWidget(self.ds_panel_jian)
+        self._yield_to_main_loop()
+
+        # ---------- CAPQHT 面板 ----------
+        self.ds_panel_capqht = QWidget()
+        apply_light_palette(self.ds_panel_capqht, COLOR_PAGE_BG, COLOR_TEXT)
+        self.ds_panel_capqht.setAttribute(Qt.WA_StyledBackground, True)
+        _set_widget_style(self.ds_panel_capqht, f"background-color: {COLOR_PAGE_BG};")
+        cq_panel_layout = QVBoxLayout(self.ds_panel_capqht)
+        cq_panel_layout.setContentsMargins(0, 0, 0, 0)
+        cq_panel_layout.setSpacing(SPACING_BLOCK)
+
+        group_capqht = QGroupBox("CAPQHT")
+        _prep_groupbox(group_capqht)
+        cq_layout = QVBoxLayout(group_capqht)
+        cq_layout.setContentsMargins(*GROUP_MARGINS)
+        cq_layout.setSpacing(GROUP_SPACING)
+        cq_hint = QLabel("公开接入，无需登录；保存后连接，下方勾选各情报源。")
+        _set_widget_style(cq_hint, STYLE_HINT)
+        cq_hint.setWordWrap(True)
+        cq_layout.addWidget(cq_hint)
+
+        def _capqht_cb(cfg_name: str, text_label: str) -> QCheckBox:
+            cb = QCheckBox(text_label)
+            cb.setChecked(getattr(self.config.message_config, cfg_name, True))
+            _set_widget_style(cb, STYLE_CHECKBOX_SOURCE)
+            status_label = QLabel("未解析")
+            _set_widget_style(status_label, STYLE_STATUS_NEUTRAL)
+            status_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            status_label.setToolTip("解析状态：本会话已解析到该源数据 / 尚未解析")
+            self.source_parse_labels[cfg_name] = status_label
+            self.source_status_texts[cfg_name] = (
+                "已解析",
+                "未解析",
+                "解析状态：本会话已解析到该源数据 / 尚未解析",
+            )
+            row = QHBoxLayout()
+            row.addWidget(cb)
+            row.addStretch()
+            row.addWidget(status_label)
+            cq_layout.addLayout(row)
+            return cb
+
+        for short, label in CAPQHT_SUB_SOURCE_SPECS:
+            flag = CAPQHT_SHORT_TO_PARSE_FLAG.get(short)
+            if not flag:
+                continue
+            setattr(self, f"{flag}_cb", _capqht_cb(flag, label))
+        cq_panel_layout.addWidget(group_capqht)
+        scroll_layout.addWidget(self.ds_panel_capqht)
+        self._yield_to_main_loop()
 
         # ---------- 辅助数据源（总开关 + Wolfx/EQSC/P2P 全部展开） ----------
         group_aux_provider = QGroupBox("辅助数据源")
@@ -3618,14 +3598,10 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         self.aux_sources_master_cb.setChecked(
             aux_sources_enabled(self.config.enabled_sources)
         )
-        self.aux_sources_master_cb.setToolTip(
-            "关闭后隐藏下方辅助源分区，并停止连接 Wolfx、EQSC、P2PQuake、PancakesAPI。"
-        )
+        self.aux_sources_master_cb.setToolTip("关闭后隐藏并停止下方辅助数据源。")
         _set_widget_style(self.aux_sources_master_cb, STYLE_CHECKBOX_SOURCE)
         gap_layout.addWidget(self.aux_sources_master_cb)
-        aux_hint = QLabel(
-            "含 Wolfx、EQSC、P2PQuake、PancakesAPI；开启后各辅助源全部展示，可与任一主源并存。"
-        )
+        aux_hint = QLabel("开启后显示下方辅助数据源，可与主数据源同时使用。")
         _set_widget_style(aux_hint, STYLE_HINT)
         aux_hint.setWordWrap(True)
         gap_layout.addWidget(aux_hint)
@@ -3673,8 +3649,9 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         gw_layout = QVBoxLayout(group_wolfx)
         gw_layout.setContentsMargins(*GROUP_MARGINS)
         gw_layout.setSpacing(GROUP_SPACING)
-        wolfx_hint = QLabel("预警与列表经 all_eew；台湾走独立通道。")
-        wolfx_hint.setToolTip("中国地震台网/JMA 地震情報经 all_eew 推送，需同时勾选对应项。")
+        wolfx_hint = QLabel(
+            "勾选后连接 all_eew 聚合流；"
+        )
         _set_widget_style(wolfx_hint, STYLE_HINT)
         wolfx_hint.setWordWrap(True)
         gw_layout.addWidget(wolfx_hint)
@@ -3694,13 +3671,13 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             _set_widget_style(st, STYLE_STATUS_NEUTRAL)
             st.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             st.setToolTip(
-                "解析状态：本会话已解析到该源数据（含 initial_all；过期未上屏也算） / 尚未解析"
+                "解析状态：本会话已收到该源数据 / 尚未收到"
             )
             self.source_parse_labels[parse_key] = st
             self.source_status_texts[parse_key] = (
                 "已解析",
                 "未解析",
-                "解析状态：本会话已解析到该源数据（含 initial_all；过期未上屏也算） / 尚未解析",
+                "解析状态：本会话已收到该源数据 / 尚未收到",
             )
             row = QHBoxLayout()
             row.addWidget(cb)
@@ -3716,11 +3693,21 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         )
         self.ali_all_parse_bmkg_cb = _wolfx_row("ali_all_parse_bmkg", "中国地震台网地震预警")
         self.ali_all_parse_cq_eew_cb = _wolfx_row("ali_all_parse_cq_eew", "重庆市地震局")
+        self.ali_all_parse_jma_tsunami_cb = _wolfx_row(
+            "ali_all_parse_jma_tsunami", "JMA 海啸信息"
+        )
+        self.ali_all_parse_jma_special_eq_cb = _wolfx_row(
+            "ali_all_parse_jma_special_eq", "JMA 南海海槽/北海道三陆情报"
+        )
         self._add_source_checkbox(
             group_wolfx,
             WOLFX_CWA_EEW_URL,
             "台湾中央气象署",
             default_value=False,
+            status_key=WOLFX_CWA_EEW_URL,
+            status_tooltip="解析状态：本会话已解析到该源数据（含过期未上屏） / 尚未解析",
+            status_connected_text="已解析",
+            status_disconnected_text="未解析",
         )
         self._add_source_checkbox(
             group_wolfx,
@@ -3728,7 +3715,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             "中国地震台网地震信息",
             default_value=False,
             status_key=WOLFX_CENC_EQLIST_URL,
-            status_tooltip="解析状态：本会话已解析到该源数据（含 initial_all；过期未上屏也算） / 尚未解析",
+            status_tooltip="解析状态：本会话已收到该源数据 / 尚未收到",
             status_connected_text="已解析",
             status_disconnected_text="未解析",
         )
@@ -3738,7 +3725,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             "JMA 地震情報",
             default_value=False,
             status_key=WOLFX_JMA_EQLIST_URL,
-            status_tooltip="解析状态：本会话已解析到该源数据（含 initial_all；过期未上屏也算） / 尚未解析",
+            status_tooltip="解析状态：本会话已收到该源数据 / 尚未收到",
             status_connected_text="已解析",
             status_disconnected_text="未解析",
         )
@@ -3749,15 +3736,14 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         gh_layout = QVBoxLayout(group_history)
         gh_layout.setContentsMargins(*GROUP_MARGINS)
         gh_layout.setSpacing(GROUP_SPACING)
-        p2p_hint = QLabel("勾选后连接；启动时 HTTP 补拉，之后靠 WSS。")
-        p2p_hint.setToolTip("下方两项决定地震情報 / 津波予報是否参与解析。")
+        p2p_hint = QLabel("勾选后连接；启动时会先拉取最新情报。")
         _set_widget_style(p2p_hint, STYLE_HINT)
         p2p_hint.setWordWrap(True)
         gh_layout.addWidget(p2p_hint)
         p2p_wss_url = P2PQUAKE_WSS_URL
         p2p_status_col_w = 88
         self.p2pquake_connect_cb = QCheckBox("P2PQuake")
-        self.p2pquake_connect_cb.setToolTip("启动 HTTP 补拉 + WebSocket")
+        self.p2pquake_connect_cb.setToolTip("勾选后连接并接收情报")
         self.p2pquake_connect_cb.setChecked(p2pquake_master_enabled(self.config.enabled_sources))
         _set_widget_style(self.p2pquake_connect_cb, STYLE_CHECKBOX_SOURCE)
         gh_layout.addWidget(self.p2pquake_connect_cb)
@@ -3774,9 +3760,9 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             st.setFixedWidth(p2p_status_col_w)
             _set_widget_style(st, STYLE_STATUS_NEUTRAL)
             st.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            st.setToolTip("解析状态：本会话已解析到该源数据（含 initial_all；过期未上屏也算） / 尚未解析")
+            st.setToolTip("解析状态：本会话已收到该源数据 / 尚未收到")
             self.source_parse_labels[parse_key] = st
-            self.source_status_texts[parse_key] = ("已解析", "未解析", "解析状态：本会话已解析到该源数据（含 initial_all；过期未上屏也算） / 尚未解析")
+            self.source_status_texts[parse_key] = ("已解析", "未解析", "解析状态：本会话已收到该源数据 / 尚未收到")
             row = QHBoxLayout()
             row.setContentsMargins(0, 0, 0, 0)
             row.addWidget(cb)
@@ -3798,8 +3784,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         gci_layout = QVBoxLayout(group_cenc_ir)
         gci_layout.setContentsMargins(*GROUP_MARGINS)
         gci_layout.setSpacing(GROUP_SPACING)
-        cenc_ir_hint = QLabel("经 Nowquake V2 接入 CENC 烈度速报。")
-        cenc_ir_hint.setToolTip("V2 WebSocket 推送完整报；建连时 HTTP 冷启动拉取最新一条。数据仅供参考。")
+        cenc_ir_hint = QLabel("接入中国地震台网烈度速报。")
         _set_widget_style(cenc_ir_hint, STYLE_HINT)
         cenc_ir_hint.setWordWrap(True)
         gci_layout.addWidget(cenc_ir_hint)
@@ -3821,11 +3806,9 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         ge_layout.setContentsMargins(*GROUP_MARGINS)
         ge_layout.setSpacing(GROUP_SPACING)
         eqsc_hint = QLabel(
-            '辅助源，实时走 WebSocket '
-            '<code>wss://equake.top/</code>（443）；与主源/Wolfx 等可同时开启，'
-            '同机构事件在字幕缓冲内跨源融合（不互斥覆盖）。登录密钥在 '
+            '辅助数据源。密钥请在 '
             '<a href="https://equake.top/auth" style="color: #3B82F6;">equake.top/auth</a>'
-            ' 申请；软件自动换取 AccessToken 后鉴权订阅。下方勾选控制订阅 scopes。'
+            ' 申请，粘贴下方并点「连接」；下方勾选订阅内容。'
         )
         eqsc_hint.setOpenExternalLinks(True)
         _set_widget_style(eqsc_hint, STYLE_HINT)
@@ -3853,7 +3836,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         eqsc_token_row.addWidget(self.eqsc_login_token_entry, 1)
         self.eqsc_auth_btn = QPushButton("连接")
         _set_widget_style(self.eqsc_auth_btn, STYLE_AUDIO_COMPACT_BTN)
-        self.eqsc_auth_btn.setToolTip("测试登录密钥并换取 AccessToken")
+        self.eqsc_auth_btn.setToolTip("测试登录密钥并完成连接")
         self.eqsc_auth_btn.clicked.connect(self._on_eqsc_auth_test_clicked)
         eqsc_token_row.addWidget(self.eqsc_auth_btn)
         ge_layout.addLayout(eqsc_token_row)
@@ -3869,7 +3852,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             "EQSC WebSocket",
             default_value=False,
             status_key=EQSC_WS_URL,
-            status_tooltip="连接状态：已连接 / 未连接（wss://equake.top/）",
+            status_tooltip="连接状态：已连接 / 未连接（wss://equake.top/v1v1）",
             status_connected_text="已连接",
             status_disconnected_text="未连接",
         )
@@ -3927,7 +3910,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         pancakes_hint = QLabel(
             '经 '
             '<a href="https://wiki.aloys23.link/wiki/PancakesAPI/%E8%81%9A%E5%90%88" style="color: #3B82F6;">'
-            "PancakesAPI</a> /api/v1/alert/ws/all 聚合推送：当前接入 GlobalQuake。"
+            'PancakesAPI</a> 推送 GlobalQuake 等情报。'
         )
         pancakes_hint.setOpenExternalLinks(True)
         _set_widget_style(pancakes_hint, STYLE_HINT)
@@ -3935,9 +3918,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         go_layout.addWidget(pancakes_hint)
         pancakes_status_col_w = 88
         self.pancakes_connect_cb = QCheckBox("PancakesAPI")
-        self.pancakes_connect_cb.setToolTip(
-            "连接 wss://api.aloys23.link/api/v1/alert/ws/all"
-        )
+        self.pancakes_connect_cb.setToolTip("勾选后连接 PancakesAPI")
         self.pancakes_connect_cb.setChecked(
             pancakes_master_enabled(self.config.enabled_sources)
         )
@@ -3990,7 +3971,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             float(getattr(self.config.message_config, "pancakes_gq_min_magnitude", 4.5) or 0.0)
         )
         self.pancakes_gq_min_magnitude_spin.setToolTip(
-            "仅作用于 GlobalQuake 地震预警；0 表示不限制。与「显示」页全局速报震级过滤相互独立。"
+            "仅作用于 GlobalQuake 地震预警；0 表示不限制。"
         )
         _set_widget_style(self.pancakes_gq_min_magnitude_spin, STYLE_SPINBOX)
         gq_mag_row.addWidget(self.pancakes_gq_min_magnitude_spin)
@@ -4010,10 +3991,9 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         gt_layout.setContentsMargins(*GROUP_MARGINS)
         gt_layout.setSpacing(GROUP_SPACING)
         typhoon_hint = QLabel(
-            '经 <a href="https://api.sismotide.top/get/#get-typhoon" style="color: #3B82F6;">Jian Project GET</a> 轮询台风实况（全局可用，无需令牌）。'
+            '经 <a href="https://api.sismotide.top/get/#get-typhoon" style="color: #3B82F6;">Jian Project</a> 轮询台风实况，无需登录。'
         )
         typhoon_hint.setOpenExternalLinks(True)
-        typhoon_hint.setToolTip("与主数据源提供者无关。")
         _set_widget_style(typhoon_hint, STYLE_HINT)
         typhoon_hint.setWordWrap(True)
         gt_layout.addWidget(typhoon_hint)
@@ -4034,6 +4014,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         aux_container_layout.addWidget(self.aux_panel_p2p)
         aux_container_layout.addWidget(self.aux_panel_pancakes)
         scroll_layout.addWidget(self.aux_panels_container)
+        self._yield_to_main_loop()
         scroll_layout.addWidget(group_cenc_ir)
         scroll_layout.addWidget(group_typhoon)
 
@@ -4042,13 +4023,52 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         )
         if provider == DATA_PROVIDER_WHEWS:
             self.radio_provider_whews.setChecked(True)
+        elif provider == DATA_PROVIDER_CAPQHT:
+            self.radio_provider_capqht.setChecked(True)
         else:
             self.radio_provider_jian.setChecked(True)
 
         def _update_data_provider_panels_visible():
-            """切换主数据源时显示/隐藏 WeJet / Jian Project 面板。"""
+            """切换主数据源时显示/隐藏 WeJet / Jian / CAPQHT 面板。"""
             self.ds_panel_whews.setVisible(self.radio_provider_whews.isChecked())
             self.ds_panel_jian.setVisible(self.radio_provider_jian.isChecked())
+            if hasattr(self, "ds_panel_capqht"):
+                self.ds_panel_capqht.setVisible(self.radio_provider_capqht.isChecked())
+
+        def _sync_weather_checkboxes_to_provider():
+            """主源切换时：若气象已开，勾选迁到当前主源面板；CAPQHT 无气象则全关。"""
+            jian_cb = getattr(self, "jian_parse_weather_cb", None)
+            whews_cb = getattr(self, "whews_parse_weatheralarm_cb", None)
+            if jian_cb is None or whews_cb is None:
+                return
+            want_capqht = (
+                hasattr(self, "radio_provider_capqht")
+                and self.radio_provider_capqht.isChecked()
+            )
+            any_on = jian_cb.isChecked() or whews_cb.isChecked()
+            self._weather_mutex_sync = True
+            try:
+                if want_capqht:
+                    whews_cb.setChecked(False)
+                    jian_cb.setChecked(False)
+                    return
+                if not any_on:
+                    return
+                want_whews = self.radio_provider_whews.isChecked()
+                whews_cb.setChecked(want_whews)
+                jian_cb.setChecked(not want_whews)
+            finally:
+                self._weather_mutex_sync = False
+
+        def _on_data_provider_toggled(_checked: bool = False):
+            _update_data_provider_panels_visible()
+            # 仅在被勾选的那一侧触发，避免两次 toggled 各跑一遍
+            sender = self.sender()
+            if sender is not None and hasattr(sender, "isChecked") and not sender.isChecked():
+                return
+            _sync_weather_checkboxes_to_provider()
+            if hasattr(self, "_mark_settings_dirty"):
+                self._mark_settings_dirty()
 
         def _update_aux_panels_visible():
             """辅助总开关：关闭时隐藏各分区；开启时全部展示。"""
@@ -4067,9 +4087,11 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
                 self.aux_panel_pancakes.setVisible(on)
 
         self._update_aux_panels_visible = _update_aux_panels_visible
+        self._sync_weather_checkboxes_to_provider = _sync_weather_checkboxes_to_provider
 
-        self.radio_provider_whews.toggled.connect(lambda _: _update_data_provider_panels_visible())
-        self.radio_provider_jian.toggled.connect(lambda _: _update_data_provider_panels_visible())
+        self.radio_provider_whews.toggled.connect(_on_data_provider_toggled)
+        self.radio_provider_jian.toggled.connect(_on_data_provider_toggled)
+        self.radio_provider_capqht.toggled.connect(_on_data_provider_toggled)
         self.aux_sources_master_cb.toggled.connect(lambda _: _update_aux_panels_visible())
         _update_data_provider_panels_visible()
         _update_aux_panels_visible()
@@ -4108,11 +4130,14 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             return JIAN_ENDPOINT_MODE_BACKUP
         return JIAN_ENDPOINT_MODE_AUTO
 
-    def _current_whews_host_from_ui(self) -> str:
-        """从设置页读取 WeJet 主机。"""
-        if hasattr(self, "radio_whews_host_backup") and self.radio_whews_host_backup.isChecked():
-            return WHEWS_HOST_BACKUP
-        return WHEWS_HOST_PRIMARY
+    def _current_whews_endpoint_mode_from_ui(self) -> str:
+        """从设置页单选读取 WeJet 服务器选择。"""
+        if hasattr(self, "radio_whews_ep_primary") and self.radio_whews_ep_primary.isChecked():
+            return WHEWS_ENDPOINT_MODE_PRIMARY
+        if hasattr(self, "radio_whews_ep_backup") and self.radio_whews_ep_backup.isChecked():
+            return WHEWS_ENDPOINT_MODE_BACKUP
+        return WHEWS_ENDPOINT_MODE_AUTO
+
 
     def _on_whews_unified_login(self) -> None:
         """打开浏览器完成 WeJet WAuth 统一登录，自动填入 wat_ 令牌。"""
@@ -4204,6 +4229,8 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
 
     def _current_data_provider_from_ui(self) -> str:
         """从设置页单选框读取当前数据源提供者。"""
+        if hasattr(self, "radio_provider_capqht") and self.radio_provider_capqht.isChecked():
+            return DATA_PROVIDER_CAPQHT
         if hasattr(self, "radio_provider_jian") and self.radio_provider_jian.isChecked():
             return DATA_PROVIDER_JIAN
         if hasattr(self, "radio_provider_whews") and self.radio_provider_whews.isChecked():
@@ -4212,7 +4239,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
 
     def _apply_main_provider_connection_flags(self) -> None:
         """
-        按顶部主数据源二选一写入连接开关：选中者启用，另两者关闭。
+        按顶部主数据源三选一写入连接开关：选中者启用，其余关闭。
         不再依赖面板内单独的 /all 勾选框。
         """
         self._update_base_urls()
@@ -4222,12 +4249,15 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         self.config.enabled_sources[all_url] = False
         self.config.enabled_sources[WHEWS_MASTER_KEY] = False
         self.config.enabled_sources[JIAN_MASTER_KEY] = False
+        self.config.enabled_sources[CAPQHT_MASTER_KEY] = False
         for u in WHEWS_WS_URLS:
             self.config.enabled_sources[u] = False
         if hasattr(self.config, "_disable_whews_dedicated_endpoints"):
             self.config._disable_whews_dedicated_endpoints()
         if provider == DATA_PROVIDER_WHEWS:
             self.config.enabled_sources[WHEWS_MASTER_KEY] = True
+        elif provider == DATA_PROVIDER_CAPQHT:
+            self.config.enabled_sources[CAPQHT_MASTER_KEY] = True
         else:
             self.config.enabled_sources[JIAN_MASTER_KEY] = True
 
@@ -4301,9 +4331,9 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         status_label = QLabel("未解析")
         _set_widget_style(status_label, STYLE_STATUS_NEUTRAL)
         status_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        status_label.setToolTip("解析状态：本会话已解析到该源数据（含 initial_all；过期未上屏也算） / 尚未解析")
+        status_label.setToolTip("解析状态：本会话已收到该源数据 / 尚未收到")
         self.source_parse_labels[sk] = status_label
-        self.source_status_texts[sk] = ("已解析", "未解析", "解析状态：本会话已解析到该源数据（含 initial_all；过期未上屏也算） / 尚未解析")
+        self.source_status_texts[sk] = ("已解析", "未解析", "解析状态：本会话已收到该源数据 / 尚未收到")
         row_layout = QHBoxLayout()
         row_layout.addWidget(checkbox)
         row_layout.addWidget(QLabel("Get"))
@@ -4433,33 +4463,24 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             'whews_parse_beijing_cb',
             'whews_parse_yunnan_cb',
             'whews_parse_ningxia_cb',
+            'whews_parse_fujian_cb',
             'whews_parse_tsunami_cb',
             'whews_parse_ntwc_cb',
             'whews_parse_ptwc_cb',
             'whews_parse_incois_cb',
             'whews_parse_jma_tsunami_cb',
-            'whews_parse_cat_tsunami_cb',
             'whews_parse_cwa_tsunami_cb',
             'whews_parse_phivolcs_cb',
-            'whews_parse_sgc_cb',
             'whews_parse_ga_cb',
-            'whews_parse_cenais_cb',
             'whews_parse_gsras_cb',
-            'whews_parse_bgs_cb',
             'whews_parse_ipma_cb',
-            'whews_parse_ssn_cb',
             'whews_parse_afad_cb',
-            'whews_parse_sed_cb',
             'whews_parse_noa_cb',
-            'whews_parse_scsn_cb',
-            'whews_parse_iag_cb',
-            'whews_parse_igp_cb',
             'whews_parse_nepal_cb',
             'whews_parse_cmt_usgs_cb',
             'whews_parse_cmt_emsc_cb',
             'whews_parse_cmt_cenc_cb',
             'whews_parse_cmt_ingv_cb',
-            'whews_parse_typhoon_cb',
             'whews_parse_weatheralarm_cb',
             'p2pquake_parse_551_cb',
             'p2pquake_parse_552_cb',
@@ -4484,6 +4505,10 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             if cb is not None:
                 cb.setChecked(True)
         for flag in JIAN_SHORT_TO_PARSE_FLAG.values():
+            cb = getattr(self, f"{flag}_cb", None)
+            if cb is not None:
+                cb.setChecked(True)
+        for flag in CAPQHT_SHORT_TO_PARSE_FLAG.values():
             cb = getattr(self, f"{flag}_cb", None)
             if cb is not None:
                 cb.setChecked(True)
@@ -4536,39 +4561,29 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             ('whews_parse_beijing_cb', 'whews_parse_beijing'),
             ('whews_parse_yunnan_cb', 'whews_parse_yunnan'),
             ('whews_parse_ningxia_cb', 'whews_parse_ningxia'),
+            ('whews_parse_fujian_cb', 'whews_parse_fujian'),
             ('whews_parse_tsunami_cb', 'whews_parse_tsunami'),
             ('whews_parse_ntwc_cb', 'whews_parse_ntwc'),
             ('whews_parse_ptwc_cb', 'whews_parse_ptwc'),
             ('whews_parse_incois_cb', 'whews_parse_incois'),
             ('whews_parse_jma_tsunami_cb', 'whews_parse_jma_tsunami'),
-            ('whews_parse_cat_tsunami_cb', 'whews_parse_cat_tsunami'),
             ('whews_parse_cwa_tsunami_cb', 'whews_parse_cwa_tsunami'),
             ('whews_parse_phivolcs_cb', 'whews_parse_phivolcs'),
-            ('whews_parse_sgc_cb', 'whews_parse_sgc'),
             ('whews_parse_ga_cb', 'whews_parse_ga'),
-            ('whews_parse_cenais_cb', 'whews_parse_cenais'),
             ('whews_parse_gsras_cb', 'whews_parse_gsras'),
-            ('whews_parse_bgs_cb', 'whews_parse_bgs'),
             ('whews_parse_ipma_cb', 'whews_parse_ipma'),
-            ('whews_parse_ssn_cb', 'whews_parse_ssn'),
             ('whews_parse_afad_cb', 'whews_parse_afad'),
-            ('whews_parse_sed_cb', 'whews_parse_sed'),
             ('whews_parse_noa_cb', 'whews_parse_noa'),
-            ('whews_parse_scsn_cb', 'whews_parse_scsn'),
-            ('whews_parse_iag_cb', 'whews_parse_iag'),
-            ('whews_parse_igp_cb', 'whews_parse_igp'),
             ('whews_parse_nepal_cb', 'whews_parse_nepal'),
             ('whews_parse_cmt_usgs_cb', 'whews_parse_cmt_usgs'),
             ('whews_parse_cmt_emsc_cb', 'whews_parse_cmt_emsc'),
             ('whews_parse_cmt_cenc_cb', 'whews_parse_cmt_cenc'),
             ('whews_parse_cmt_ingv_cb', 'whews_parse_cmt_ingv'),
-            ('whews_parse_typhoon_cb', 'whews_parse_typhoon'),
                 ('whews_parse_cenc_int_cb', 'whews_parse_cenc_int'),
                 ('whews_parse_cmt_gfz_cb', 'whews_parse_cmt_gfz'),
                 ('whews_parse_funvisis_cb', 'whews_parse_funvisis'),
                 ('whews_parse_cheji_cb', 'whews_parse_cheji'),
                 ('whews_parse_nea_cb', 'whews_parse_nea'),
-                ('whews_parse_jma_okiai_cb', 'whews_parse_jma_okiai'),
             ('whews_parse_weatheralarm_cb', 'whews_parse_weatheralarm'),
             ('p2pquake_parse_551_cb', 'p2pquake_parse_551'),
             ('p2pquake_parse_552_cb', 'p2pquake_parse_552'),
@@ -4593,6 +4608,10 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
                 default_val = getattr(self.config.message_config, cfg_name, True)
                 cb.setChecked(bool(default_val))
         for flag in JIAN_SHORT_TO_PARSE_FLAG.values():
+            cb = getattr(self, f"{flag}_cb", None)
+            if cb is not None:
+                cb.setChecked(bool(getattr(self.config.message_config, flag, True)))
+        for flag in CAPQHT_SHORT_TO_PARSE_FLAG.values():
             cb = getattr(self, f"{flag}_cb", None)
             if cb is not None:
                 cb.setChecked(bool(getattr(self.config.message_config, flag, True)))
@@ -4629,7 +4648,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         place_layout.setContentsMargins(*GROUP_MARGINS)
         place_layout.setSpacing(GROUP_SPACING)
 
-        mode_hint = QLabel("二选一，不可同时启用。")
+        mode_hint = QLabel("二选一。")
         _set_widget_style(mode_hint, STYLE_HINT)
         mode_hint.setWordWrap(True)
         place_layout.addWidget(mode_hint)
@@ -4640,8 +4659,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         _set_widget_style(fix_radio, STYLE_RADIO)
         place_mode_group.addButton(fix_radio, 0)
         place_layout.addWidget(fix_radio)
-        fix_info = QLabel("按经纬度用 FE 区域库修正国外地名。")
-        fix_info.setToolTip("CENC、CWA、JMA、HKO、P2PQuake 使用原始地名，无需 API 密钥。")
+        fix_info = QLabel("按经纬度修正国外地名。")
         _set_widget_style(fix_info, STYLE_HINT + " padding-left: 22px;")
         fix_info.setWordWrap(True)
         place_layout.addWidget(fix_info)
@@ -4651,7 +4669,6 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         place_mode_group.addButton(baidu_radio, 1)
         place_layout.addWidget(baidu_radio)
         baidu_info = QLabel("将非中文地名译为中文，需 API 密钥。")
-        baidu_info.setToolTip("CENC、CWA、JMA、HKO、P2PQuake 仍使用原始地名。")
         _set_widget_style(baidu_info, STYLE_HINT + " padding-left: 22px;")
         baidu_info.setWordWrap(True)
         place_layout.addWidget(baidu_info)
@@ -4856,8 +4873,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         alert_outer.addWidget(_subhead("闪烁与颜色"))
         grid_flash = _v_field_grid()
 
-        hint_dur_label = QLabel("提示期随预警有效期；滚完一周可提前结束。")
-        hint_dur_label.setToolTip("与「预警/消息更新」中的发震时间有效期（及 JMA/四川单独窗口）一致。")
+        hint_dur_label = QLabel("提示时长随预警有效期；滚完一周可提前结束。")
         hint_dur_label.setWordWrap(True)
         _set_widget_style(hint_dur_label, STYLE_HINT)
         grid_flash.addWidget(hint_dur_label, 0, 0, 1, 2)
@@ -4921,7 +4937,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         output_file_checkbox.setChecked(self.config.log_config.output_to_file)
         _set_widget_style(output_file_checkbox, STYLE_CHECKBOX_LOG)
         log_layout.addWidget(output_file_checkbox)
-        output_file_desc = QLabel("保存到 log.txt")
+        output_file_desc = QLabel("保存到日志文件")
         _set_widget_style(output_file_desc, STYLE_HINT + " padding-left: 22px;")
         output_file_desc.setWordWrap(True)
         log_layout.addWidget(output_file_desc)
@@ -4929,7 +4945,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         clear_log_checkbox.setChecked(self.config.log_config.clear_log_on_startup)
         _set_widget_style(clear_log_checkbox, STYLE_CHECKBOX_LOG)
         log_layout.addWidget(clear_log_checkbox)
-        clear_log_desc = QLabel("每次启动时清空")
+        clear_log_desc = QLabel("每次启动时清空日志")
         _set_widget_style(clear_log_desc, STYLE_HINT + " padding-left: 22px;")
         clear_log_desc.setWordWrap(True)
         log_layout.addWidget(clear_log_desc)
@@ -4937,7 +4953,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         split_date_checkbox.setChecked(self.config.log_config.split_by_date)
         _set_widget_style(split_date_checkbox, STYLE_CHECKBOX_LOG)
         log_layout.addWidget(split_date_checkbox)
-        split_date_desc = QLabel("按日期命名（log_YYYYMMDD.txt）")
+        split_date_desc = QLabel("按日期分文件保存")
         _set_widget_style(split_date_desc, STYLE_HINT + " padding-left: 22px;")
         split_date_desc.setWordWrap(True)
         log_layout.addWidget(split_date_desc)
@@ -4954,7 +4970,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         log_size_layout.addWidget(log_size_spinbox)
         log_size_layout.addStretch()
         log_layout.addLayout(log_size_layout)
-        log_size_desc = QLabel("达此大小后自动备份（未按日分割时）")
+        log_size_desc = QLabel("达到大小后自动备份")
         _set_widget_style(log_size_desc, STYLE_HINT)
         log_size_desc.setWordWrap(True)
         log_layout.addWidget(log_size_desc)
@@ -5004,9 +5020,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         self.custom_source_status_label = custom_source_status_label
         custom_src_layout.addWidget(custom_source_status_label)
         custom_hint = QLabel(
-            "HTTP 按间隔轮询；WS 实时推送。按上方格式推送预警 JSON。"
-            "发震时间超过「预警有效期」（默认约 5 分钟）的报文会被丢弃。"
-            "留空关闭。"
+            "支持网页轮询或实时推送；按上方格式提供预警数据。过期预警会被忽略。留空则关闭。"
         )
         _set_widget_style(custom_hint, STYLE_HINT)
         custom_hint.setWordWrap(True)
@@ -5454,7 +5468,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         _set_widget_style(title, f"font-size: 20px; font-weight: bold; color: {COLOR_TEXT};")
         layout.addWidget(title)
 
-        hint = QLabel("每分钟记录一次，最多最近 60 分钟")
+        hint = QLabel("每分钟记录一次，最多保留最近 60 分钟")
         hint.setWordWrap(True)
         _set_widget_style(hint, STYLE_HINT)
         layout.addWidget(hint)
@@ -5567,7 +5581,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
                     getattr(self.config.ws_config, "jian_endpoint_mode", "auto")
                 )
             if host == JIAN_API_HOST_BACKUP or JIAN_API_HOST_BACKUP in low:
-                return "Jian Project API -Bcakup"
+                return "Jian Project API -Backup"
             return "Jian Project API -Primary"
         if "api.p2pquake.net" in low:
             return "P2PQuake"
@@ -5587,8 +5601,22 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             return "NowQuake CENC-IR"
         if "api.aloys23.link" in low or name in ("pancakes", "pancakesapi"):
             return "PancakesAPI"
-        if "api.2v8.cn/ws/all" in low or "api.beecld.com/ws/all" in low:
-            return "WeJet all"
+        if is_whews_url(url) or "api.2v8.cn/ws/all" in low or "api.beecld.com/ws/all" in low:
+            host = ""
+            parent = self.parent()
+            if parent is not None and hasattr(parent, "get_data_source_health_snapshot"):
+                try:
+                    health = (parent.get_data_source_health_snapshot() or {}).get(url) or {}
+                    host = (health.get("connect_host") or "").strip()
+                except Exception:
+                    host = ""
+            if not host:
+                host = whews_active_host(
+                    getattr(self.config.ws_config, "whews_endpoint_mode", "auto")
+                )
+            if host == WHEWS_HOST_BACKUP or WHEWS_HOST_BACKUP in low:
+                return "WeJet API -Backup"
+            return "WeJet API -Primary"
         return source_name or url
 
     def _compute_health_percent(self, connection_state: str, heartbeat_state: str, timeout_count: int, heartbeat_age: Any, timeout_threshold: float) -> float:
@@ -5972,13 +6000,20 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             apply_builtin_whews_cea_credentials(self.config.ws_config)
         except Exception:
             pass
-        if hasattr(self, "_current_whews_host_from_ui"):
-            self.config.ws_config.whews_host = self._current_whews_host_from_ui()
+        if hasattr(self, "_current_whews_endpoint_mode_from_ui"):
+            mode = self._current_whews_endpoint_mode_from_ui()
+            self.config.ws_config.whews_endpoint_mode = mode
+            self.config.ws_config.whews_host = WHEWS_HOST_PRIMARY
+            set_whews_endpoint_mode(mode)
         if hasattr(self, "_current_jian_endpoint_from_ui"):
             mode = self._current_jian_endpoint_from_ui()
             self.config.ws_config.jian_endpoint_mode = mode
             set_jian_endpoint_mode(mode)
         for flag in JIAN_SHORT_TO_PARSE_FLAG.values():
+            cb = getattr(self, f"{flag}_cb", None)
+            if cb is not None:
+                setattr(self.config.message_config, flag, cb.isChecked())
+        for flag in CAPQHT_SHORT_TO_PARSE_FLAG.values():
             cb = getattr(self, f"{flag}_cb", None)
             if cb is not None:
                 setattr(self.config.message_config, flag, cb.isChecked())
@@ -6009,39 +6044,29 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             ('whews_parse_beijing_cb', 'whews_parse_beijing'),
             ('whews_parse_yunnan_cb', 'whews_parse_yunnan'),
             ('whews_parse_ningxia_cb', 'whews_parse_ningxia'),
+            ('whews_parse_fujian_cb', 'whews_parse_fujian'),
             ('whews_parse_tsunami_cb', 'whews_parse_tsunami'),
             ('whews_parse_ntwc_cb', 'whews_parse_ntwc'),
             ('whews_parse_ptwc_cb', 'whews_parse_ptwc'),
             ('whews_parse_incois_cb', 'whews_parse_incois'),
             ('whews_parse_jma_tsunami_cb', 'whews_parse_jma_tsunami'),
-            ('whews_parse_cat_tsunami_cb', 'whews_parse_cat_tsunami'),
             ('whews_parse_cwa_tsunami_cb', 'whews_parse_cwa_tsunami'),
             ('whews_parse_phivolcs_cb', 'whews_parse_phivolcs'),
-            ('whews_parse_sgc_cb', 'whews_parse_sgc'),
             ('whews_parse_ga_cb', 'whews_parse_ga'),
-            ('whews_parse_cenais_cb', 'whews_parse_cenais'),
             ('whews_parse_gsras_cb', 'whews_parse_gsras'),
-            ('whews_parse_bgs_cb', 'whews_parse_bgs'),
             ('whews_parse_ipma_cb', 'whews_parse_ipma'),
-            ('whews_parse_ssn_cb', 'whews_parse_ssn'),
             ('whews_parse_afad_cb', 'whews_parse_afad'),
-            ('whews_parse_sed_cb', 'whews_parse_sed'),
             ('whews_parse_noa_cb', 'whews_parse_noa'),
-            ('whews_parse_scsn_cb', 'whews_parse_scsn'),
-            ('whews_parse_iag_cb', 'whews_parse_iag'),
-            ('whews_parse_igp_cb', 'whews_parse_igp'),
             ('whews_parse_nepal_cb', 'whews_parse_nepal'),
             ('whews_parse_cmt_usgs_cb', 'whews_parse_cmt_usgs'),
             ('whews_parse_cmt_emsc_cb', 'whews_parse_cmt_emsc'),
             ('whews_parse_cmt_cenc_cb', 'whews_parse_cmt_cenc'),
             ('whews_parse_cmt_ingv_cb', 'whews_parse_cmt_ingv'),
-            ('whews_parse_typhoon_cb', 'whews_parse_typhoon'),
                 ('whews_parse_cenc_int_cb', 'whews_parse_cenc_int'),
                 ('whews_parse_cmt_gfz_cb', 'whews_parse_cmt_gfz'),
                 ('whews_parse_funvisis_cb', 'whews_parse_funvisis'),
                 ('whews_parse_cheji_cb', 'whews_parse_cheji'),
                 ('whews_parse_nea_cb', 'whews_parse_nea'),
-                ('whews_parse_jma_okiai_cb', 'whews_parse_jma_okiai'),
             ('whews_parse_weatheralarm_cb', 'whews_parse_weatheralarm'),
             ('eqsc_parse_jma_eew_cb', 'eqsc_parse_jma_eew'),
             ('eqsc_parse_cea_cb', 'eqsc_parse_cea'),
@@ -6073,6 +6098,14 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             self.config.message_config.ali_all_parse_bmkg = self.ali_all_parse_bmkg_cb.isChecked()
         if hasattr(self, 'ali_all_parse_cq_eew_cb'):
             self.config.message_config.ali_all_parse_cq_eew = self.ali_all_parse_cq_eew_cb.isChecked()
+        if hasattr(self, 'ali_all_parse_jma_tsunami_cb'):
+            self.config.message_config.ali_all_parse_jma_tsunami = (
+                self.ali_all_parse_jma_tsunami_cb.isChecked()
+            )
+        if hasattr(self, 'ali_all_parse_jma_special_eq_cb'):
+            self.config.message_config.ali_all_parse_jma_special_eq = (
+                self.ali_all_parse_jma_special_eq_cb.isChecked()
+            )
         if hasattr(self, 'p2pquake_parse_551_cb'):
             self.config.message_config.p2pquake_parse_551 = self.p2pquake_parse_551_cb.isChecked()
         if hasattr(self, 'p2pquake_parse_552_cb'):
@@ -6081,9 +6114,11 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             self.config.message_config.pancakes_gq_min_magnitude = float(
                 self.pancakes_gq_min_magnitude_spin.value()
             )
+        provider = self._current_data_provider_from_ui()
+        sync_weather_source_to_provider(self.config.message_config, provider)
         enforce_weather_source_mutex(
             self.config.message_config,
-            prefer=self._current_data_provider_from_ui(),
+            prefer=provider,
         )
         enforce_jma_report_mutex(self.config.message_config, prefer="main")
         self._sync_data_source_connection_switches_to_config()
@@ -6162,16 +6197,8 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         if hasattr(self, "auto_save_settings_cb") and self.auto_save_settings_cb is not None:
             g.auto_save_settings = self.auto_save_settings_cb.isChecked()
         self._save_audio_settings()
-        if 'min_report_magnitude' in self.display_vars:
-            mc.min_report_magnitude = float(self.display_vars['min_report_magnitude'].value())
-        if 'geo_filter_enabled' in self.display_vars:
-            mc.geo_filter_enabled = self.display_vars['geo_filter_enabled'].isChecked()
-        if 'geo_filter_latitude' in self.display_vars:
-            mc.geo_filter_latitude = float(self.display_vars['geo_filter_latitude'].value())
-        if 'geo_filter_longitude' in self.display_vars:
-            mc.geo_filter_longitude = float(self.display_vars['geo_filter_longitude'].value())
-        if 'geo_filter_radius_km' in self.display_vars:
-            mc.geo_filter_radius_km = float(self.display_vars['geo_filter_radius_km'].value())
+        mc.min_report_magnitude = 0.0
+        mc.geo_filter_enabled = False
         if 'weather_region_filter_enabled' in self.display_vars:
             mc.weather_region_filter_enabled = self.display_vars['weather_region_filter_enabled'].isChecked()
         if 'weather_region_filter' in self.display_vars:
@@ -6344,13 +6371,20 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             apply_builtin_whews_cea_credentials(self.config.ws_config)
         except Exception:
             pass
-        if hasattr(self, "_current_whews_host_from_ui"):
-            self.config.ws_config.whews_host = self._current_whews_host_from_ui()
+        if hasattr(self, "_current_whews_endpoint_mode_from_ui"):
+            mode = self._current_whews_endpoint_mode_from_ui()
+            self.config.ws_config.whews_endpoint_mode = mode
+            self.config.ws_config.whews_host = WHEWS_HOST_PRIMARY
+            set_whews_endpoint_mode(mode)
         if hasattr(self, "aux_sources_master_cb"):
             self.config.enabled_sources[AUX_SOURCES_MASTER_KEY] = (
                 self.aux_sources_master_cb.isChecked()
             )
         for flag in JIAN_SHORT_TO_PARSE_FLAG.values():
+            cb = getattr(self, f"{flag}_cb", None)
+            if cb is not None:
+                setattr(self.config.message_config, flag, cb.isChecked())
+        for flag in CAPQHT_SHORT_TO_PARSE_FLAG.values():
             cb = getattr(self, f"{flag}_cb", None)
             if cb is not None:
                 setattr(self.config.message_config, flag, cb.isChecked())
@@ -6418,9 +6452,11 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             self.config.message_config.pancakes_gq_min_magnitude = float(
                 self.pancakes_gq_min_magnitude_spin.value()
             )
+        provider = self._current_data_provider_from_ui()
+        sync_weather_source_to_provider(self.config.message_config, provider)
         enforce_weather_source_mutex(
             self.config.message_config,
-            prefer=self._current_data_provider_from_ui(),
+            prefer=provider,
         )
         enforce_jma_report_mutex(self.config.message_config, prefer="main")
         # EQSC 总开关来自 source_vars（EQSC_WS_URL）；辅源关闭时上面已强制 False
@@ -7008,24 +7044,8 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             if hasattr(self, "auto_save_settings_cb") and self.auto_save_settings_cb is not None:
                 self.config.gui_config.auto_save_settings = self.auto_save_settings_cb.isChecked()
             self._save_audio_settings()
-            if 'min_report_magnitude' in self.display_vars:
-                self.config.message_config.min_report_magnitude = float(
-                    self.display_vars['min_report_magnitude'].value()
-                )
-            if 'geo_filter_enabled' in self.display_vars:
-                self.config.message_config.geo_filter_enabled = self.display_vars['geo_filter_enabled'].isChecked()
-            if 'geo_filter_latitude' in self.display_vars:
-                self.config.message_config.geo_filter_latitude = float(
-                    self.display_vars['geo_filter_latitude'].value()
-                )
-            if 'geo_filter_longitude' in self.display_vars:
-                self.config.message_config.geo_filter_longitude = float(
-                    self.display_vars['geo_filter_longitude'].value()
-                )
-            if 'geo_filter_radius_km' in self.display_vars:
-                self.config.message_config.geo_filter_radius_km = float(
-                    self.display_vars['geo_filter_radius_km'].value()
-                )
+            self.config.message_config.min_report_magnitude = 0.0
+            self.config.message_config.geo_filter_enabled = False
             if 'weather_region_filter_enabled' in self.display_vars:
                 self.config.message_config.weather_region_filter_enabled = (
                     self.display_vars['weather_region_filter_enabled'].isChecked()

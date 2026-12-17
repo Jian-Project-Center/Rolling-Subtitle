@@ -1051,8 +1051,12 @@ class _ScrollingTextMixin:
         self._ensure_timer_stopped()
         QWidget.hideEvent(self, event)
 
-    def _scroll(self):
-        """滚动动画（由 QTimer 调用，供 ScrollingText / ScrollingTextCPU 共用）"""
+    def _scroll(self, *, force_immediate_paint: bool = False):
+        """滚动动画（由 QTimer 调用，供 ScrollingText / ScrollingTextCPU 共用）。
+
+        force_immediate_paint: 系统标题栏缩放等进入 Win32 模态循环时，
+        update() 不会被派发，需用 repaint() 同步刷新。
+        """
         if not self.isVisible():
             self._ensure_timer_stopped()
             return
@@ -1084,7 +1088,10 @@ class _ScrollingTextMixin:
             self.scroll_completed.emit()
             return
         getattr(self, '_refresh_offscreen_image', lambda: None)()
-        self.update()
+        if force_immediate_paint:
+            self.repaint()
+        else:
+            self.update()
 
     def show_loading_message(self):
         """显示加载提示消息（供 ScrollingText / ScrollingTextCPU 共用）"""
@@ -1658,7 +1665,7 @@ class _ScrollingTextMixin:
             force: 是否强制更新（即使正在滚动），用于预警消息
             message_type: 消息类型（可选），用于配置热修改时重新获取颜色
             parsed_data: 解析后的数据字典（可选），用于气象预警颜色计算和热修改
-            fallback_image_path: 保留参数以兼容调用方；气象预警已改为仅在线图标，不再使用本地回退
+            fallback_image_path: 兼容参数；气象预警优先本地 p00 图库，缺失再官方拉取
             image_after_text: True 时图片在文字后绘制（如 CMT 沙滩球在消息末尾）
             text_color_segments: 非空时按 (片段, #RRGGBB) 分段着色；``text`` 须与各片段拼接一致（用于告警阶段一/二）
         """

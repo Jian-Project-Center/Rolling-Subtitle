@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from .base_adapter import BaseAdapter
@@ -19,6 +20,7 @@ from config import Config, WOLFX_CENC_EQLIST_URL, WOLFX_JMA_EQLIST_URL
 from utils.logger import get_logger
 from utils import timezone_utils
 from utils.jma_eew_special import classify_jma_eew_special, intensity_valid
+from utils.jma_shindo import jma_special_eq_organization, jma_special_eq_place_title
 
 logger = get_logger()
 
@@ -32,9 +34,13 @@ WOLFX_TYPE_MAP: Dict[str, str] = {
     "cwa_eew": "wolfx_cwa_eew",
     "cenc_eqlist": "wolfx_cenc",
     "jma_eqlist": "wolfx_jma_eqlist",
+    "jma_tsunami": "wolfx_jma_tsunami",
+    "jma_special_eq": "wolfx_jma_special_eq",
 }
 
-WOLFX_REPORT_TYPES = frozenset({"wolfx_cenc", "wolfx_jma_eqlist"})
+WOLFX_REPORT_TYPES = frozenset(
+    {"wolfx_cenc", "wolfx_jma_eqlist", "wolfx_jma_tsunami", "wolfx_jma_special_eq"}
+)
 
 # source_type -> 消息配置解析开关字段名（与设置页 Wolfx 区块一致）
 # wolfx_cwa_eew 由 WOLFX_CWA_EEW_URL 连接开关控制
@@ -44,18 +50,23 @@ WOLFX_PARSE_FLAG: Dict[str, str] = {
     "wolfx_fj_eew": "ali_all_parse_jma_volcano",
     "wolfx_cenc_eew": "ali_all_parse_bmkg",
     "wolfx_cq_eew": "ali_all_parse_cq_eew",
+    "wolfx_jma_tsunami": "ali_all_parse_jma_tsunami",
+    "wolfx_jma_special_eq": "ali_all_parse_jma_special_eq",
 }
 
 ORG_BY_SOURCE: Dict[str, str] = {
-    # 各 Wolfx 子源对应的机构显示名称
-    "wolfx_jma_eew": "日本气象厅（Wolfx）",
-    "wolfx_sc_eew": "四川省地震局（Wolfx）",
-    "wolfx_fj_eew": "福建省地震局（Wolfx）",
-    "wolfx_cenc_eew": "中国地震台网（Wolfx）",
-    "wolfx_cq_eew": "重庆市地震局（Wolfx）",
-    "wolfx_cwa_eew": "台湾中央气象署（Wolfx）",
-    "wolfx_cenc": "中国地震台网中心（Wolfx）",
-    "wolfx_jma_eqlist": "日本气象厅地震情报（Wolfx）",
+    # 各 Wolfx 子源对应的机构显示名称（不带数据源前缀）
+    "wolfx_jma_eew": "日本气象厅地震预警",
+    "wolfx_sc_eew": "四川省地震局",
+    "wolfx_fj_eew": "福建省地震局",
+    "wolfx_cenc_eew": "中国地震台网",
+    "wolfx_cq_eew": "重庆市地震局",
+    "wolfx_cwa_eew": "台湾中央气象署",
+    "wolfx_cenc": "中国地震台网中心自动测定/正式测定",
+    "wolfx_jma_eqlist": "日本气象厅地震情报",
+    "wolfx_jma_tsunami": "日本气象厅海啸预警",
+    # 字幕标头按 product 动态映射，勿依赖本默认文案
+    "wolfx_jma_special_eq": "日本气象厅特别地震信息",
 }
 
 
@@ -160,6 +171,116 @@ def _list_fingerprint(data: Dict[str, Any], item: Dict[str, Any]) -> str:
     return f"{eid}|{t}|{mag}"
 
 
+_TSUNAMI_STATUS_LEVEL = {
+    "active": "海啸警报",
+    "forecast_only": "津波予報",
+    "cleared": "解除",
+    "expired": "已过期",
+    "none_reported": "津波なし",
+    "unknown": "状态不明",
+    "uninitialized": "未取得",
+}
+
+_TSUNAMI_AREA_LEVEL = {
+    "major_warning": "大海啸警报",
+    "warning": "海啸警报",
+    "advisory": "海啸注意报",
+    "forecast": "津波予報",
+    "cleared": "解除",
+    "none": "津波なし",
+}
+
+_SPECIAL_PRODUCT_PRIORITY = {
+    "VYSE50": 0,
+    "VYSE60": 1,
+    "VYSE51": 2,
+    "VYSE52": 3,  # 定期解说 ≠ 临时警戒，优先级最低
+}
+
+
+def _pick_worst_tsunami_area_level(areas: Any) -> str:
+    """从 areas[].level 取最高警戒档位文案。"""
+    order = ("major_warning", "warning", "advisory", "forecast", "cleared", "none")
+    best_idx = len(order)
+    best = ""
+    if not isinstance(areas, list):
+        return best
+    for item in areas:
+        if not isinstance(item, dict):
+            continue
+        lv = str(item.get("level") or "").strip().lower()
+        if lv in order:
+            idx = order.index(lv)
+            if idx < best_idx:
+                best_idx = idx
+                best = _TSUNAMI_AREA_LEVEL.get(lv, lv)
+    return best
+
+
+def _wolfx_magnitude(data: Dict[str, Any]) -> float:
+    """
+    震级：优先 Magnitude（文档推荐）；Magunitude 为弃用拼写兼容回退。
+    """
+    mag = data.get("Magnitude")
+    if mag is None:
+        mag = data.get("magnitude")
+    if mag is None:
+        mag = data.get("Magunitude")
+    return _to_float(mag, 0.0)
+
+
+def _parse_rfc3339_utc(value: Any) -> Optional[datetime]:
+    """解析 UTC RFC 3339；失败返回 None。"""
+    s = str(value or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+# 预报/解除/无海啸等终态：即便 validUntil 被上游续期，发布时间过旧也不再上屏
+_MILD_TSUNAMI_STATUS = frozenset(
+    {"forecast_only", "cleared", "none_reported", "expired"}
+)
+_TSUNAMI_MILD_MAX_AGE_SEC = 72 * 3600
+
+
+def _jma_tsunami_issued_age_seconds(data: Dict[str, Any]) -> Optional[float]:
+    """报告发布时间距今秒数；无法解析时返回 None。"""
+    report = data.get("report") if isinstance(data.get("report"), dict) else {}
+    issued = str(report.get("issuedAt") or report.get("time") or "").strip()
+    dt = _parse_rfc3339_utc(issued)
+    if dt is None:
+        return None
+    return (datetime.now(timezone.utc) - dt).total_seconds()
+
+
+def _jma_tsunami_client_trusted(data: Dict[str, Any]) -> bool:
+    """
+    客户端可信窗口（对齐 Wolfx 文档）：
+    - trusted=true 且 validUntil 非空且当前早于期限 → 可信
+    - cleared / none_reported / expired：允许播官方终态，不要求窗口
+    - trusted=false、未取得、或活跃态已过期 → 不可信（勿当现行警报）
+    """
+    status = str(data.get("status") or "").strip().lower()
+    if status in ("cleared", "none_reported", "expired"):
+        return True
+    if status in ("uninitialized",):
+        return False
+    if data.get("trusted") is False:
+        return False
+    vu = _parse_rfc3339_utc(data.get("validUntil"))
+    if vu is None:
+        # 无期限：仅在未明确否认信任时放行（兼容缺字段旧帧）
+        return data.get("trusted") is not False
+    return datetime.now(timezone.utc) < vu
+
+
 class WolfxAdapter(BaseAdapter):
     """Wolfx all_eew / cwa_eew 端点解析（列表速报亦经 all_eew）。"""
 
@@ -217,6 +338,10 @@ class WolfxAdapter(BaseAdapter):
             logger.debug("WolfxAdapter: 训练报 isTraining，跳过")
             return None  # 训练报不展示
 
+        if source_type == "wolfx_jma_tsunami":
+            return self._build_jma_tsunami_dict(raw_data)
+        if source_type == "wolfx_jma_special_eq":
+            return self._build_jma_special_eq_dict(raw_data)
         if source_type in WOLFX_REPORT_TYPES:
             return self._build_report_dict(raw_data, source_type)
         return self._build_warning_dict(raw_data, source_type)
@@ -298,6 +423,10 @@ class WolfxAdapter(BaseAdapter):
             if shindo:
                 result["epiIntensity"] = shindo
                 result["intensity"] = shindo
+            # max_lpgm：0～4 字符串；0 为官方观测值；空串表示无有效观测
+            lpgm = str(item.get("max_lpgm") or "").strip()
+            if lpgm:
+                result["lg_intensity"] = lpgm
             title = str(item.get("Title") or item.get("title") or "").strip()
             if title:
                 result["wolfx_jma_eqlist_title"] = title
@@ -309,10 +438,7 @@ class WolfxAdapter(BaseAdapter):
 
     def _build_warning_dict(self, data: Dict[str, Any], source_type: str) -> Dict[str, Any]:
         """将 Wolfx 子源原始字段映射为标准化预警字典。"""
-        mag = data.get("Magunitude")
-        if mag is None:
-            mag = data.get("Magnitude") or data.get("magnitude")
-        magnitude = _to_float(mag, 0.0)
+        magnitude = _wolfx_magnitude(data)
 
         place = (
             data.get("HypoCenter")
@@ -482,4 +608,191 @@ class WolfxAdapter(BaseAdapter):
                 if m_s or m_r:
                     result["wolfx_jma_max_int_change"] = {"string": m_s, "reason": m_r}
 
+        return result
+
+    def _build_jma_tsunami_dict(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Wolfx jma_tsunami 全国海啸快照 → 标准化海啸速报。"""
+        status = str(data.get("status") or "").strip().lower()
+        report = data.get("report") if isinstance(data.get("report"), dict) else {}
+        title = str(report.get("title") or "").strip()
+        product = str(report.get("product") or "").strip()
+        area_level = _pick_worst_tsunami_area_level(data.get("areas"))
+        level = area_level or _TSUNAMI_STATUS_LEVEL.get(status, status or "海啸信息")
+        text_body = str(data.get("text") or "").strip()
+        comments = data.get("comments") if isinstance(data.get("comments"), dict) else {}
+        warning_c = str(comments.get("warning") or "").strip()
+        description = (warning_c or text_body).replace("\n", " ").strip()
+        report_id = str(report.get("id") or "").strip()
+        # 业务指纹：忽略仅因 md5/validUntil 续期而无实质变化的推送（含已判定跳过的过期快照）
+        biz_fp = "|".join(
+            (
+                status,
+                area_level or level or "",
+                report_id,
+                str(data.get("trusted")),
+                description[:240],
+            )
+        )
+        source_type = "wolfx_jma_tsunami"
+        if biz_fp and self._last_list_fp.get(source_type) == biz_fp:
+            return None
+
+        if not _jma_tsunami_client_trusted(data):
+            # 不可信或活跃态已过 validUntil：勿当现行警报；lastKnown 仅供参考
+            if biz_fp:
+                self._last_list_fp[source_type] = biz_fp
+            logger.debug(
+                "WolfxAdapter: jma_tsunami 未在可信窗口内"
+                f"（trusted={data.get('trusted')!r} status={data.get('status')!r}），跳过"
+            )
+            return None
+
+        # 预报/解除等：上游可无限续 validUntil，须按官方发布时间裁掉陈旧快照
+        if status in _MILD_TSUNAMI_STATUS:
+            age = _jma_tsunami_issued_age_seconds(data)
+            if age is not None and age > _TSUNAMI_MILD_MAX_AGE_SEC:
+                if biz_fp:
+                    self._last_list_fp[source_type] = biz_fp
+                logger.debug(
+                    "WolfxAdapter: jma_tsunami 终态/预报过旧"
+                    f"（status={status!r} age={age:.0f}s），跳过"
+                )
+                return None
+
+        if biz_fp:
+            self._last_list_fp[source_type] = biz_fp
+
+        md5 = str(data.get("md5") or "").strip()
+        issued = str(report.get("issuedAt") or report.get("time") or "").strip()
+        shock_time = timezone_utils.utc_to_display(issued) if issued else ""
+
+        event_ids = report.get("eventIds") if isinstance(report.get("eventIds"), list) else []
+        event_id = str(
+            report_id or (event_ids[0] if event_ids else "") or md5 or biz_fp
+        ).strip()
+
+        place_name = title or level or "海啸信息"
+        result: Dict[str, Any] = {
+            "type": "report",
+            "is_tsunami": True,
+            "source_type": source_type,
+            "place_name": place_name,
+            "shock_time": shock_time,
+            "organization": ORG_BY_SOURCE.get(source_type, "日本气象厅海啸信息"),
+            "magnitude": 0.0,
+            "latitude": 0.0,
+            "longitude": 0.0,
+            "event_id": event_id,
+            "tsunami_warning_level": level,
+            "tsunami_level": level,
+            "tsunami_warning_title": title,
+            "tsunami_description": description,
+            "raw_data": dict(data),
+            "whews": False,
+        }
+        if product:
+            result["tsunami_product"] = product
+        if status:
+            result["wolfx_tsunami_status"] = status
+        if data.get("trusted") is True:
+            result["wolfx_tsunami_trusted"] = True
+        elif data.get("trusted") is False:
+            result["wolfx_tsunami_trusted"] = False
+        vu = str(data.get("validUntil") or "").strip()
+        if vu:
+            result["wolfx_tsunami_valid_until"] = vu
+        if description:
+            result["description"] = description
+        return result
+
+    @staticmethod
+    def _compose_jma_special_eq_body(report: Dict[str, Any], appendices: Any) -> str:
+        """
+        拼接官方全文：text + notice + next + 对应 appendix。
+        滚动字幕播完整电文，不再做结论摘要截断。
+        """
+        parts: List[str] = []
+        for key in ("text", "notice", "next"):
+            chunk = str(report.get(key) or "").strip()
+            if chunk:
+                parts.append(chunk)
+        try:
+            idx = report.get("appendix")
+            if idx is not None and isinstance(appendices, list):
+                i = int(idx)
+                if 0 <= i < len(appendices):
+                    ap = str(appendices[i] or "").strip()
+                    if ap:
+                        parts.append(ap)
+        except (TypeError, ValueError):
+            pass
+        body = " ".join(parts)
+        body = body.replace("\r\n", "\n").replace("\r", "\n")
+        body = re.sub(r"[ \t\u3000]+", " ", body)
+        body = re.sub(r"\n+", " ", body)
+        return body.strip()
+
+    def _build_jma_special_eq_dict(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Wolfx jma_special_eq（南海海槽/北海道三陆）→ 情报速报（官方全文）。"""
+        md5 = str(data.get("md5") or "").strip()
+        source_type = "wolfx_jma_special_eq"
+        if md5 and self._last_list_fp.get(source_type) == md5:
+            return None
+
+        reports = data.get("reports")
+        if not isinstance(reports, list) or not reports:
+            return None
+        ranked: List[Tuple[int, Dict[str, Any]]] = []
+        for item in reports:
+            if not isinstance(item, dict):
+                continue
+            product = str(item.get("product") or "").strip().upper()
+            pri = _SPECIAL_PRODUCT_PRIORITY.get(product, 99)
+            ranked.append((pri, item))
+        if not ranked:
+            return None
+        ranked.sort(key=lambda x: x[0])
+        report = ranked[0][1]
+
+        # VYSE52 定期解说 ≠ 临时警戒，仍展示全文但优先级低于 VYSE50/60/51
+        product = str(report.get("product") or "").strip().upper()
+        label = str(report.get("label") or report.get("kind") or "").strip()
+        place_name = jma_special_eq_place_title(report, product)
+        organization = jma_special_eq_organization(product)
+        body = self._compose_jma_special_eq_body(report, data.get("appendices"))
+        status = str(report.get("status") or "").strip().lower()
+        if status == "cancelled" and body:
+            body = f"{body} （已取消）"
+        elif status == "corrected" and body:
+            body = f"{body} （订正）"
+
+        issued = str(report.get("issuedAt") or report.get("time") or "").strip()
+        shock_time = timezone_utils.utc_to_display(issued) if issued else ""
+        event_ids = report.get("eventIds") if isinstance(report.get("eventIds"), list) else []
+        event_id = str(report.get("id") or (event_ids[0] if event_ids else "") or md5).strip()
+        fp = md5 or f"{event_id}|{product}|{issued}"
+        if self._last_list_fp.get(source_type) == fp:
+            return None
+        self._last_list_fp[source_type] = fp
+
+        result: Dict[str, Any] = {
+            "type": "report",
+            "source_type": source_type,
+            "place_name": place_name,
+            "shock_time": shock_time,
+            "organization": organization,
+            "magnitude": 0.0,
+            "latitude": 0.0,
+            "longitude": 0.0,
+            "event_id": event_id,
+            "info_type": label or product,
+            "description": body,
+            "raw_data": dict(data),
+            "whews": False,
+            "is_jma_special_eq": True,
+        }
+        if product:
+            result["wolfx_special_product"] = product
+        if status:
+            result["wolfx_special_status"] = status
         return result

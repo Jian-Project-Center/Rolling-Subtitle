@@ -32,42 +32,9 @@ def event_coordinates(parsed_data: Dict[str, Any]) -> Optional[tuple]:
     return lat, lon
 
 
-def _is_non_quake_report(parsed_data: Dict[str, Any]) -> bool:
-    """海啸 / 台风等非地震速报（不受速报震级阈值约束）。"""
-    if not isinstance(parsed_data, dict):
-        return False
-    return bool(
-        parsed_data.get("is_tsunami")
-        or parsed_data.get("is_typhoon")
-        or parsed_data.get("jian_typhoon")
-    )
-
-
 def passes_magnitude_filter(parsed_data: Dict[str, Any], config: Any, message_type: str) -> bool:
-    """
-    速报震级过滤：0 表示不启用。
-    仅约束地震速报；预警 / 气象 / 火山 / 海啸 / 台风不受限。
-    """
-    mc = getattr(config, "message_config", None)
-    if mc is None:
-        return True
-    if message_type in ("warning", "weather", "volcano"):
-        return True
-    if message_type != "report":
-        return True
-    if _is_non_quake_report(parsed_data):
-        return True
-    try:
-        min_mag = float(getattr(mc, "min_report_magnitude", 0) or 0)
-    except (TypeError, ValueError):
-        min_mag = 0.0
-    if min_mag <= 0:
-        return True  # 0 表示不限制震级
-    try:
-        mag = float(parsed_data.get("magnitude") or 0)
-    except (TypeError, ValueError):
-        return False  # 启用阈值后无法解析震级 → 不放行
-    return mag >= min_mag
+    """速报最低震级过滤已下线，始终放行。"""
+    return True
 
 
 def passes_geo_filter(
@@ -75,39 +42,8 @@ def passes_geo_filter(
     config: Any,
     message_type: Optional[str] = None,
 ) -> bool:
-    """
-    关注区域（圆心+半径）过滤。
-    仅作用于地震速报 / 预警；气象走「气象地区过滤」；海啸/台风/火山无坐标时放行。
-    启用后地震消息缺坐标 → 拒绝（避免「圈外静默漏进」）。
-    """
-    mc = getattr(config, "message_config", None)
-    if mc is None or not getattr(mc, "geo_filter_enabled", False):
-        return True
-
-    mt = (message_type or parsed_data.get("type") or "report") if isinstance(parsed_data, dict) else "report"
-    # 气象预警有独立地区过滤，不套用圆心半径
-    if mt == "weather" or (
-        isinstance(parsed_data, dict) and parsed_data.get("source_type") == "weatheralarm"
-    ):
-        return True
-
-    coords = event_coordinates(parsed_data)
-    if coords is None:
-        # 地震速报/预警缺坐标：启用区域过滤后应丢弃
-        if mt in ("report", "warning") and not _is_non_quake_report(parsed_data or {}):
-            return False
-        return True
-
-    try:
-        center_lat = float(getattr(mc, "geo_filter_latitude", 0))
-        center_lon = float(getattr(mc, "geo_filter_longitude", 0))
-        radius = float(getattr(mc, "geo_filter_radius_km", 1000) or 1000)
-    except (TypeError, ValueError):
-        return True
-    if radius <= 0:
-        return True
-    dist = haversine_km(center_lat, center_lon, coords[0], coords[1])
-    return dist <= radius  # 在半径内则通过
+    """关注区域过滤已下线，始终放行。"""
+    return True
 
 
 _REGION_SPLIT_RE = re.compile(r"[,，;；、\s]+")
@@ -350,7 +286,7 @@ def should_accept_message(
     config: Any,
     message_type: str,
 ) -> bool:
-    """综合震级、区域与气象预警过滤。"""
+    """综合过滤入口（震级/区域已下线，仅气象过滤仍生效）。"""
     if not passes_magnitude_filter(parsed_data, config, message_type):
         return False
     if not passes_geo_filter(parsed_data, config, message_type):
