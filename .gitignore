@@ -30,8 +30,6 @@ secrets.json
 # 构建/打包（忽略构建输出及打包脚本、spec）
 build/
 build*.bat
-一键打包.bat
-一键打包-单文件.bat
 *.spec
 installer.iss
 deploy/rolling-update/
@@ -55,13 +53,7 @@ Region Fe Fix/build_korea_regions.py
 # 本地辅助（不上传）
 tools/
 cleanup_only.sh
-clear_repo_and_cleanup.bat
 run.bat
-上传到GitHub.bat
-同步到GitHub.bat
-同步到Gitee.bat
-同步到GitHub和Gitee.bat
-发布Release.bat
 GITHUB_上传说明.md
 
 # 本地 UPX（打包压缩用，勿提交）
@@ -90,9 +82,7 @@ wiki/
 wiki-gitee/
 wiki-temp/
 
-# 非核心文档与脚本（不上传）
-docs/
-tests/
+# 非核心文档与脚本（不上传）；降屎山方案与 pytest 需入库
 docs/软件自动更新说明.md
 使用说明书.md
 打包检查报告.md

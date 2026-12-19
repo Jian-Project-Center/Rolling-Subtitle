@@ -1,0 +1,18 @@
+{
+  "type": "jma-eew",
+  "Data": {
+    "id": "fixture-jma-eew-001",
+    "placeName": "福島県沖",
+    "magnitude": 5.4,
+    "latitude": 37.5,
+    "longitude": 141.7,
+    "depth": 30,
+    "originTime": 1704067200000,
+    "intensity": "4",
+    "number": 2,
+    "isFinal": false,
+    "isCancel": false,
+    "isTraining": false,
+    "isWarn": true
+  }
+}

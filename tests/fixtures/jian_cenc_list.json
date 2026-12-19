@@ -1,0 +1,15 @@
+{
+  "type": "cenclist_response",
+  "Data": [
+    {
+      "id": "fixture-cenc-001",
+      "placeName": "四川阿坝州汶川县",
+      "magnitude": 4.2,
+      "latitude": 31.0,
+      "longitude": 103.4,
+      "depth": 12,
+      "originTime": 1704067200000,
+      "infoTypeName": "正式测定"
+    }
+  ]
+}

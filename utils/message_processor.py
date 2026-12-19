@@ -320,48 +320,16 @@ class MessageProcessor:
             # 出错时默认有效，避免误过滤
             return True
 
+    # ---- formatters 委托（P5） ----
     @staticmethod
     def _raw_or_data_has_epi_intensity_key(data: Dict[str, Any]) -> bool:
-        """是否存在报文自带的强度字段（含 Jian/CWA/JMA 的 intensity）。"""
-        keys = (
-            "intensity",
-            "max_intensity",
-            "epiIntensity",
-            "epi_intensity",
-            "MaxIntensity",
-            "maxIntensity",
-        )
-        raw = data.get("raw_data")
-        if isinstance(raw, dict) and any(k in raw for k in keys):
-            return True
-        return any(k in data for k in keys)
+        from utils.formatters.intensity import _raw_or_data_has_epi_intensity_key
+        return _raw_or_data_has_epi_intensity_key(data)
 
     @staticmethod
     def _resolve_epi_intensity_value(data: Dict[str, Any]) -> Any:
-        """从解析结果或 raw_data 中提取震中烈度/震度数值。"""
-        keys = (
-            "intensity",
-            "max_intensity",
-            "epi_intensity",
-            "epiIntensity",
-            "MaxIntensity",
-            "maxIntensity",
-        )
-        raw = data.get("raw_data")
-        for k in keys:
-            v = data.get(k)
-            if v is None or isinstance(v, (dict, list)):
-                continue
-            if str(v).strip() != "":
-                return v
-        if isinstance(raw, dict):
-            for k in keys:
-                rv = raw.get(k)
-                if rv is None or isinstance(rv, (dict, list)):
-                    continue
-                if str(rv).strip() != "":
-                    return rv
-        return None
+        from utils.formatters.intensity import _resolve_epi_intensity_value
+        return _resolve_epi_intensity_value(data)
 
     def _append_epi_intensity_after_depth(
         self,
@@ -369,43 +337,8 @@ class MessageProcessor:
         data: Dict[str, Any],
         source_type: str,
     ) -> None:
-        """
-        深度之后：仅当报文自带强度字段时追加；官方未提供则不写。
-        - 日台情报（jma_eq/cwa/p2pquake 等）：「最大震度」
-        - 日台 EEW：「预估最大震度」
-        - 其它源：「最大烈度」
-        """
-        st = (source_type or "").strip().lower()
-        if not self._raw_or_data_has_epi_intensity_key(data):
-            return
-        epi_intensity = self._resolve_epi_intensity_value(data)
-        if epi_intensity is None:
-            return
-        es = str(epi_intensity).strip()
-        if not es or es.lower() in ("0", "0.0", "null", "none"):
-            return
-
-        # 情报观测最大震度：沿用原文（避免 2 → 2.0）
-        if st in SOURCE_JP_TW_REPORT_MAX_SHINDO:
-            message_parts.append(f"，最大震度{es}")
-            return
-
-        if st in SOURCE_NO_CHINA_EPI_ESTIMATE:
-            # EEW 预估震度（含 5弱/5強 等）
-            message_parts.append(f"，预估最大震度{es}")
-            return
-
-        try:
-            intensity_val = self._safe_float(epi_intensity, float("nan"))
-        except (ValueError, TypeError):
-            intensity_val = float("nan")
-        if intensity_val == intensity_val:  # 非 NaN：纯数值
-            if intensity_val > 0:
-                message_parts.append(f"，最大烈度{intensity_val:.1f}")
-            # ≤0 为上游占位，不展示
-            return
-        # 非数值烈度（如 GlobalQuake MMI 罗马数字 I–XII）按原文展示
-        message_parts.append(f"，最大烈度{es}")
+        from utils.formatters.intensity import _append_epi_intensity_after_depth
+        return _append_epi_intensity_after_depth(self, message_parts, data, source_type)
 
     @staticmethod
     def _append_jma_intensity_areas_detail(
@@ -413,32 +346,13 @@ class MessageProcessor:
         data: Dict[str, Any],
         source_type: str,
     ) -> None:
-        """JMA 情报：最大震度后追加 intensityAreas 分区详情。"""
-        st = (source_type or "").strip().lower()
-        if st not in ("jma_eq", "wolfx_jma_eqlist", "eqsc_jma_report"):
-            return
-        areas = data.get("intensity_areas")
-        if not isinstance(areas, list) or not areas:
-            raw = data.get("raw_data")
-            if isinstance(raw, dict):
-                areas = raw.get("intensityAreas")
-        detail = format_jma_intensity_areas_detail(areas)
-        if detail:
-            message_parts.append(f"。{detail}")
+        from utils.formatters.intensity import _append_jma_intensity_areas_detail
+        return _append_jma_intensity_areas_detail(message_parts, data, source_type)
 
     @staticmethod
     def _append_lg_intensity(message_parts: list, data: Dict[str, Any]) -> None:
-        """追加长周期地震动阶级（含 Wolfx jma_eqlist 的 max_lpgm）。"""
-        lg = str(data.get("lg_intensity") or "").strip()
-        if not lg:
-            raw = data.get("raw_data") if isinstance(data.get("raw_data"), dict) else {}
-            lg = str(
-                raw.get("lgIntensity") or raw.get("max_lpgm") or ""
-            ).strip()
-        # 0 为气象厅明确观测值，亦展示；空串/不明跳过
-        if not lg or lg in ("不明",):
-            return
-        message_parts.append(f"，长周期地震动阶级{lg}")
+        from utils.formatters.intensity import _append_lg_intensity
+        return _append_lg_intensity(message_parts, data)
 
     @staticmethod
     def _append_wolfx_jma_accuracy_line(
@@ -446,956 +360,83 @@ class MessageProcessor:
         data: Dict[str, Any],
         source_type: str,
     ) -> None:
-        """Wolfx JMA EEW：Accuracy 震中/深度/震级精度说明（新 JSON 格式）。"""
-        if (source_type or "").strip().lower() != "wolfx_jma_eew":
-            return
-        ae = (data.get("wolfx_jma_accuracy_epicenter") or "").strip()
-        ad = (data.get("wolfx_jma_accuracy_depth") or "").strip()
-        am = (data.get("wolfx_jma_accuracy_magnitude") or "").strip()
-        chunks: list[str] = []
-        if ae:
-            chunks.append(f"震中精度：{ae}")
-        if ad:
-            chunks.append(f"深度精度：{ad}")
-        if am:
-            chunks.append(f"震级精度：{am}")
-        if not chunks:
-            return
-        message_parts.append("。" + "，".join(chunks) + "，")
-
-
-
-
+        from utils.formatters.intensity import _append_wolfx_jma_accuracy_line
+        return _append_wolfx_jma_accuracy_line(message_parts, data, source_type)
 
     def _format_warning_message(self, data: Dict[str, Any]) -> str:
-        """
-        格式化预警消息
-        格式：【中国地震预警网预警】第1报，shocktime地点发生X级地震，震源深度X公里
-        省级预警格式：【province地震局地震预警】第1报，shocktime地点发生X.X级地震，震源深度X公里
-        日本气象厅格式：【日本气象厅 紧急地震速报 infoTypeName】 第1报，shocktime地点发生X.X级地震，震源深度X公里
-        日本气象厅最终报格式：【日本气象厅 紧急地震速报 infoTypeName】 最终报，shocktime地点发生X.X级地震，震源深度X公里
-        
-        注意：
-        - cancel / isCancel 为真时，format_message 直接返回 None（由主窗口统一撤回）
-        - final字段为true时，显示"最终报"而不是"第x报"
-        - 预警地名：百度翻译模式下对非中文数据源翻译；地名修正模式下保持适配器处理结果
-        """
-        try:
-            organization = data.get('organization', '')
-            source_type = data.get('source_type', '')  # 获取数据源类型
-            province = data.get('province', '')  # 获取省份（用于省级预警）
-            info_type = data.get('info_type', '')  # 获取infoTypeName字段（用于日本气象厅，保持日语原文）
-            magnitude = self._safe_float(data.get('magnitude', 0), 0.0)
-            # KMA 等：优先使用适配器写入的中文地名
-            place_name = (data.get('placename_zh') or '').strip() or data.get('place_name', '')
-        except Exception as e:
-            logger.error(f"【消息处理器】获取预警消息字段时出错: {e}")
-            organization = ''
-            source_type = ''
-            province = ''
-            info_type = ''
-            magnitude = self._safe_float(data.get('magnitude', 0), 0.0)
-            place_name = (data.get('placename_zh') or '').strip() or data.get('place_name', '')
-
-        place_name = self._localize_place_name(
-            place_name,
-            source_type,
-            data.get('latitude'),
-            data.get('longitude'),
-        )
-        
-        # 获取updates、shock_time、depth等字段并构建消息
-        updates = data.get('updates')
-        # 确保updates是整数
-        if updates is not None:
-            try:
-                updates = int(updates)
-                if updates <= 0:
-                    updates = None
-            except (ValueError, TypeError):
-                updates = None
-        # SA（ShakeAlert）预警如果没有updates，按第1报处理
-        if updates is None and source_type == 'sa':
-            updates = 1
-        shock_time = data.get('shock_time', '')  # 获取发震时间
-        # JMA 特殊手法（PLUM/Level/IPF单点）深度不可靠时不展示
-        jma_omit_depth = bool(data.get("jma_omit_depth"))
-        # 上游缺失或不合法时不捏造深度（勿默认 10km）；0 表示极浅，保留
-        depth = None
-        if not jma_omit_depth and data.get("depth") is not None:
-            try:
-                depth_v = self._safe_float(data.get("depth"), -1.0)
-                if depth_v >= 0:
-                    depth = depth_v
-            except Exception:
-                depth = None
-        
-        try:
-            # 构建消息
-            message_parts = []
-            
-            # 机构名称：统一「机构中文名 + 地震预警/速报」，不带数据源前缀
-            if source_type in ('jma', 'wolfx_jma_eew', 'eqsc_jma_eew'):
-                warn_area_type = (data.get('warn_area_type') or info_type or '').strip()
-                if warn_area_type:
-                    message_parts.append(f"【日本气象厅 紧急地震速报 {warn_area_type}】")
-                else:
-                    message_parts.append("【日本气象厅 紧急地震速报】")
-            elif source_type in ('cea', 'eqsc_cea'):
-                message_parts.append("【中国地震预警网预警】")
-            elif source_type in ('cea-pr', 'eqsc_cea_pr') and (province or data.get('province')):
-                prov = province or data.get('province')
-                message_parts.append(f"【{prov}地震局地震预警】")
-            elif source_type in ('cea-pr', 'eqsc_cea_pr'):
-                message_parts.append("【中国地震预警网-省级预警】")
-            elif source_type in ('cwa-eew', 'eqsc_cwa_eew', 'wolfx_cwa_eew'):
-                message_parts.append("【台湾中央气象署地震预警】")
-            elif source_type in ('pancakes_gq', 'globalquake'):
-                message_parts.append("【GlobalQuake地震预警】")
-            elif source_type == 'wolfx_sc_eew':
-                message_parts.append("【四川省地震局地震预警】")
-            elif source_type == 'wolfx_fj_eew':
-                message_parts.append("【福建省地震局地震预警】")
-            elif source_type == 'wolfx_cenc_eew':
-                message_parts.append("【中国地震台网地震预警】")
-            elif source_type == 'wolfx_cq_eew':
-                message_parts.append("【重庆市地震局地震预警】")
-            elif source_type == 'early_est':
-                message_parts.append("【Early-est地震预警】")
-            elif organization:
-                # 对于其他预警，处理机构名称
-                # 如果机构名称已经包含"地震预警"或"地震情报"，直接使用，不再添加后缀
-                if "地震预警" in organization or "地震情报" in organization:
-                    message_parts.append(f"【{organization}】")
-                elif organization.endswith("地震预警网"):
-                    message_parts.append(f"【{organization}预警】")
-                elif organization.endswith("预警"):
-                    # 已有「预警」结尾（如美国ShakeAlert预警），不再追加，避免「预警预警」
-                    message_parts.append(f"【{organization}】")
-                else:
-                    message_parts.append(f"【{organization}预警】")
-            else:
-                # 如果没有机构名称，根据source_type生成默认名称
-                source_name_map = {
-                    'cea': '中国地震预警网',
-                    'cea-pr': '省级地震局',
-                    'cwa-eew': '台湾中央气象署',
-                    'jma': '日本气象厅',
-                    'sa': '美国ShakeAlert',
-                    'kma-eew': '韩国气象厅',
-                    'wolfx_jma_eew': '日本气象厅',
-                    'wolfx_sc_eew': '四川省地震局',
-                    'wolfx_fj_eew': '福建省地震局',
-                    'wolfx_cenc_eew': '中国地震台网',
-                    'eqsc_jma_eew': '日本气象厅',
-                    'eqsc_cea': '中国地震预警网',
-                }
-                default_org = source_name_map.get(source_type, '地震')
-                if default_org.endswith('预警'):
-                    message_parts.append(f"【{default_org}】")
-                else:
-                    message_parts.append(f"【{default_org}地震预警】")
-
-            # 报数（放在机构名称后面）
-            # 只有存在updates字段且大于0时才显示报数
-            # 某些数据源（如sa）可能没有updates字段
-            # JMA数据的final为true时，显示"最终报"而不是"第x报"
-            if updates and updates > 0:
-                # JMA / Wolfx-JMA / Wolfx-福建：final 为真时显示「最终报」（与 Wolfx jma_eew、fj_eew 字段 isFinal 一致）
-                is_final = data.get('final', False)
-                if is_final and source_type in ('jma', 'wolfx_jma_eew', 'wolfx_fj_eew', 'eqsc_jma_eew'):
-                    message_parts.append("最终报")
-                else:
-                    message_parts.append(f"第{updates}报")
-            
-            # 发震时间（放在报数后面，如果报数不存在，时间前也需要逗号）
-            # 格式要求：【机构】第N报，shocktime，地点发生X级地震，震源深度X公里
-            if shock_time:
-                # 如果前面有报数，时间前加逗号；如果没有报数，时间前也加逗号（紧跟在机构名称后）
-                # 时间后面也需要加逗号
-                message_parts.append(f"，{shock_time}，")
-            
-            # 地点和震级（震级保留一位小数）
-            if place_name and magnitude > 0:
-                message_parts.append(f"{place_name}发生{magnitude:.1f}级地震")
-            elif place_name:
-                message_parts.append(f"{place_name}发生地震")
-            elif magnitude > 0:
-                message_parts.append(f"发生{magnitude:.1f}级地震")
-            # 如果既没有地点也没有震级，至少添加一个基本描述
-            elif not place_name and magnitude == 0:
-                message_parts.append("发生地震")
-            
-            # 添加深度信息（深度保留整数；0=极浅；JMA 特殊手法省略不可靠深度）
-            if depth is not None and depth >= 0:
-                depth_int = int(round(depth, 0))
-                message_parts.append(f"，震源深度{depth_int}公里")
-            self._append_epi_intensity_after_depth(message_parts, data, source_type)
-            self._append_lg_intensity(message_parts, data)
-            if data.get("warning_areas"):
-                label = "警报区域"
-                message_parts.append(f"，{label}：{data['warning_areas']}")
-            self._append_wolfx_jma_accuracy_line(message_parts, data, source_type)
-
-            result = "".join(message_parts)
-            # 如果结果为空或只包含机构名称和标点，返回默认消息
-            if not result or result.strip() == "" or (len(message_parts) <= 2 and "【" in result and "】" in result):
-                logger.warning(f"预警消息格式化结果为空或不完整，数据: {data}")
-                # 尝试构建一个基本的预警消息
-                org_name = data.get('organization', '')
-                source_type = data.get('source_type', '')
-                if org_name:
-                    result = f"【{org_name}预警】数据更新"
-                elif source_type:
-                    # 根据source_type生成默认机构名称
-                    source_name_map = {
-                        'cea': '中国地震预警网',
-                        'cea-pr': '省级地震局',
-                        'cwa-eew': '台湾中央气象局',
-                        'jma': '日本气象厅',
-                        'sa': '美国ShakeAlert',
-                        'kma-eew': '韩国气象厅',
-                        'wolfx_jma_eew': '緊急地震速報',
-                        'wolfx_sc_eew': '四川省地震局',
-                        'wolfx_fj_eew': '福建省地震局',
-                        'wolfx_cenc_eew': '中国地震台网地震预警',
-                    }
-                    default_org = source_name_map.get(source_type, '地震预警')
-                    result = f"【{default_org}预警】数据更新"
-                else:
-                    result = "【地震预警】数据更新"
-            return result
-        except Exception as e:
-            logger.error(f"格式化预警消息时出错: {e}, 数据: {data}", exc_info=True)
-            # 返回一个基本的预警消息，避免完全失败
-            try:
-                org_name = data.get('organization', '')
-                if org_name:
-                    return f"【{org_name}预警】数据更新"
-            except Exception:
-                pass
-            return "【地震预警】数据更新"
+        from utils.formatters.warning import format_warning_message
+        return format_warning_message(self, data)
 
     @staticmethod
     def _shock_time_to_cmt_display(shock_time: str) -> str:
-        """将 shock_time（YYYY-MM-DD HH:mm:ss）转为 CMT 展示格式：YYYY年M月D日HH:mm:ss。"""
-        if not shock_time or not shock_time.strip():
-            return shock_time or ""
-        dt = timezone_utils.parse_display_time(shock_time.strip())
-        if dt is None:
-            return shock_time
-        return dt.strftime("%Y年%-m月%-d日%H:%M:%S") if sys.platform != "win32" else f"{dt.year}年{dt.month}月{dt.day}日{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}"
+        from utils.formatters.cenc import _shock_time_to_cmt_display
+        return _shock_time_to_cmt_display(shock_time)
 
     @staticmethod
     def _parse_depth_with_error(depth_str: str) -> tuple:
-        """解析 depth 字符串如 '612(+/- 8)'，返回 (主值km, 误差km或None)。"""
-        if not depth_str:
-            return (10.0, None)
-        s = depth_str.strip()
-        main_match = re.match(r'^([\d.]+)', s)
-        main_km = float(main_match.group(1)) if main_match else 10.0
-        err_match = re.search(r'[+＋]\s*/\s*-\s*([\d.]+)', s)
-        err_km = float(err_match.group(1)) if err_match else None
-        return (main_km, err_km)
+        from utils.formatters.cenc import _parse_depth_with_error
+        return _parse_depth_with_error(depth_str)
 
     @staticmethod
     def _csis_roman_intensity(value: Any) -> str:
-        """仪器烈度四舍五入为 CSIS 罗马数字（NowQuake 文档建议）。"""
-        try:
-            v = float(value)
-        except (TypeError, ValueError):
-            return ""
-        if v < 0:
-            return ""
-        n = int(round(v))
-        romans = {
-            1: "I", 2: "II", 3: "III", 4: "IV", 5: "V", 6: "VI",
-            7: "VII", 8: "VIII", 9: "IX", 10: "X", 11: "XI", 12: "XII",
-        }
-        if n <= 0:
-            return "I"
-        return romans.get(min(n, 12), str(n))
+        from utils.formatters.cenc import _csis_roman_intensity
+        return _csis_roman_intensity(value)
 
     @staticmethod
     def _is_cenc_report_source(source_type: str, organization: str = "") -> bool:
-        """CENC 速报（不含烈度速报 / 矩张量）。"""
-        st = (source_type or "").strip().lower()
-        if st in ("cenc", "wolfx_cenc", "eqsc_cenc"):
-            return True
-        org = (organization or "").strip()
-        return org == "中国地震台网中心自动测定/正式测定" or (
-            "中国地震台网中心" in org
-            and "烈度" not in org
-            and "矩" not in org
-            and ("自动" in org or "正式" in org or "Wolfx" in org or "EQSC" in org)
-        )
+        from utils.formatters.cenc import _is_cenc_report_source
+        return _is_cenc_report_source(source_type, organization)
 
     @staticmethod
     def _resolve_cenc_determination(data: Dict[str, Any]) -> str:
-        """
-        CENC 仅两种标头：正式测定 / 自动测定。
-        优先 infoTypeName / type / info_type，其次事件 id 后缀 _M/_A。
-        """
-        raw = data.get("raw_data") if isinstance(data.get("raw_data"), dict) else {}
-        candidates: list = [
-            data.get("info_type"),
-            data.get("infoTypeName"),
-            raw.get("infoTypeName"),
-            raw.get("info_type"),
-            raw.get("type"),
-            data.get("type"),
-        ]
-        for cand in candidates:
-            if cand is None or isinstance(cand, (dict, list)):
-                continue
-            clean = str(cand).strip().strip("[]")
-            if not clean:
-                continue
-            low = clean.lower()
-            if "正式" in clean or low in (
-                "reviewed",
-                "manual",
-                "confirmed",
-                "final",
-                "m",
-            ):
-                return "正式测定"
-            if "自动" in clean or low in (
-                "automatic",
-                "auto",
-                "preliminary",
-                "auto_determined",
-                "a",
-            ):
-                return "自动测定"
-
-        # 事件 id：…_M 正式 / …_A 自动（含基座后带后缀）
-        eid = str(data.get("event_id") or raw.get("id") or raw.get("eventId") or "").strip()
-        if re.search(r"_M(?:\b|$)", eid) or eid.endswith("_M"):
-            return "正式测定"
-        if re.search(r"_A(?:\b|$)", eid) or eid.endswith("_A"):
-            return "自动测定"
-
-        # isAuto / automatic 布尔
-        for key in ("isAuto", "is_auto", "automatic", "auto"):
-            for src in (data, raw):
-                if not isinstance(src, dict) or key not in src:
-                    continue
-                val = src.get(key)
-                if val is True or str(val).strip().lower() in ("1", "true", "yes"):
-                    return "自动测定"
-                if val is False or str(val).strip().lower() in ("0", "false", "no"):
-                    return "正式测定"
-
-        # 无法区分时：有测定类速报默认按正式测定展示（不再用「地震信息」）
-        return "正式测定"
+        from utils.formatters.cenc import _resolve_cenc_determination
+        return _resolve_cenc_determination(data)
 
     def _format_cenc_ir_message(self, data: Dict[str, Any]) -> str:
-        """
-        CENC 烈度速报（cenc-ir）：对齐 PySide6 版显示文案。
-        格式：标头 + 时间地点震级 + 烈度文本摘要 + 最大PGA/PGV。
-        """
-        org = (data.get('organization') or '中国地震台网中心烈度速报').strip()
-        t = (data.get('shock_time') or '').strip()
-        place = (data.get('place_name') or '').strip()
-        mag = self._safe_float(data.get('magnitude', 0), 0.0)
-        raw_text = (data.get('cenc_ir_intensity_info_text') or '').strip()
-        if not raw_text and data.get('raw_data'):
-            raw = data.get('raw_data') or {}
-            if isinstance(raw, dict):
-                raw_text = (raw.get('intensity_info_text') or '').strip()
-
-        # 清理常见脏字符与换行；与 PySide6 版保持一致
-        body = raw_text.replace('\ufeff', '').replace('\r', '').replace('\n', '')
-        body = re.sub(r'\s+', ' ', body).strip()
-        body = re.sub(r"基于\s*'([^']+)'", r"基于《\1》", body, count=1)
-        if "《" not in body[:24]:
-            body = re.sub(r"基于\s*\u2018([^\u2019]+)\u2019", r"基于《\1》", body, count=1)
-        body = body.replace(",", "，")
-        body = re.sub(r"(\d度)\.(\d)", r"\1。\2", body)
-        body = re.sub(r"(平方千米)\.", r"\1。", body)
-
-        instruments = data.get('cenc_ir_instrument_intensity_json')
-        if instruments is None and data.get('raw_data'):
-            raw = data.get('raw_data') or {}
-            if isinstance(raw, dict):
-                instruments = raw.get('instrument_intensity_json')
-        max_pga = None
-        max_pgv = None
-        max_estimate_int = None
-        max_estimate_place = ""
-        station_count = 0
-        if isinstance(instruments, list):
-            for row in instruments:
-                if not isinstance(row, dict):
-                    continue
-                station_count += 1
-                try:
-                    pga = float(row.get('PGA', row.get('pga', 0)) or 0)
-                    pgv = float(row.get('PGV', row.get('pgv', 0)) or 0)
-                except (TypeError, ValueError):
-                    continue
-                max_pga = pga if max_pga is None or pga > max_pga else max_pga
-                max_pgv = pgv if max_pgv is None or pgv > max_pgv else max_pgv
-                try:
-                    est_i = float(row.get('estimateInt', row.get('INT', row.get('int', 0))) or 0)
-                except (TypeError, ValueError):
-                    est_i = None
-                if est_i is not None and (max_estimate_int is None or est_i > max_estimate_int):
-                    max_estimate_int = est_i
-                    province = str(row.get('Province') or '').strip()
-                    city = str(row.get('City') or '').strip()
-                    county = str(row.get('County') or '').strip()
-                    town = str(row.get('Town') or '').strip()
-                    if not (province or city or county or town):
-                        loc = row.get('location_name')
-                        if isinstance(loc, dict):
-                            province = str(loc.get('province') or '').strip()
-                            city = str(loc.get('city') or '').strip()
-                            county = str(loc.get('county') or '').strip()
-                            town = str(loc.get('town') or '').strip()
-                    name_parts = [x for x in (province, city, county, town) if x]
-                    max_estimate_place = "".join(name_parts) if name_parts else ""
-
-        mag_str = f"{mag:.1f}".rstrip('0').rstrip('.') if mag else "0"
-        parts = [f"【{org}】"]
-        if t:
-            parts.append(t)
-        parts.append(" ，" if t else "，")
-        if place:
-            parts.append(place)
-        parts.append(f"发生{mag_str}级地震")
-        obs_max = data.get("max_intensity")
-        if obs_max is None:
-            obs_max = data.get("maxIntensity")
-        if obs_max is None and max_estimate_int is not None:
-            obs_max = max_estimate_int
-        roman = self._csis_roman_intensity(obs_max) if obs_max is not None else ""
-        obs_phrase = f"本次事件观测到的最大仪器烈度{roman}" if roman else ""
-
-        if not body:
-            # 当数据源未给 intensity_info_text 时，基于台站烈度自动补全摘要
-            auto_bits = []
-            if station_count > 0:
-                auto_bits.append(f"共接入{station_count}个台站烈度样本")
-            if obs_phrase:
-                auto_bits.append(obs_phrase)
-            if max_estimate_place:
-                auto_bits.append(f"代表区域{max_estimate_place}")
-            if auto_bits:
-                body = "，".join(auto_bits)
-            else:
-                body = "台站烈度数据已接收"
-        elif obs_phrase and obs_phrase not in body:
-            # 官方 info 多为等震线推测文案；按文档另行标注观测最大仪器烈度
-            if body.endswith(("。", "！", "？", ".", "!", "?")):
-                body = f"{body}{obs_phrase}"
-            else:
-                body = f"{body}。{obs_phrase}"
-
-        if body:
-            parts.append("，")
-            parts.append(body)
-        tail_bits = []
-        if max_pga is not None:
-            tail_bits.append(f"最大PGA {max_pga:g}")
-        if max_pgv is not None:
-            tail_bits.append(f"最大PGV {max_pgv:g}")
-        if tail_bits:
-            if parts and not str(parts[-1]).endswith(('。', '！', '？')):
-                parts.append("。")
-            parts.append(" ".join(tail_bits))
-        out = "".join(parts)
-        if not out.endswith(('。', '！', '？')):
-            out += "。"
-        return out
+        from utils.formatters.cenc import format_cenc_ir_message
+        return format_cenc_ir_message(self, data)
 
     def _format_typhoon_live_message(self, data: Dict[str, Any]) -> str:
-        """格式化台风实况数据"""
-        organization = (data.get('organization') or '台风实时与历史数据').strip()
-        time_point = (data.get('Time') or data.get('shock_time') or '').strip()
-        name = (data.get('Name') or data.get('place_name') or '').strip()
-        enname = (data.get('Enname') or data.get('enname') or '').strip()
-        ckposition = (data.get('Ckposition') or data.get('ckposition') or '').strip()
-        power = (data.get('Power') or data.get('power') or '').strip()
-        speed = (data.get('Speed') or data.get('speed') or '').strip()
-        strong = (data.get('Strong') or data.get('strong') or '').strip()
-        pressure = (data.get('Pressure') or data.get('pressure') or '').strip()
-        movespeed = (data.get('Movespeed') or data.get('movespeed') or '').strip()
-        movedirection = (data.get('Movedirection') or data.get('movedirection') or '').strip()
-        jl = (data.get('Jl') or data.get('jl') or '').strip()
-
-        header = f"【{organization}】"
-        bits = []
-        if time_point:
-            bits.append(time_point)
-        title = f"台风“{name}”" if name else "台风"
-        if enname:
-            title += f"（{enname}）"
-        bits.append(f"{title}的中心位于{ckposition}" if ckposition else title)
-        if power or speed:
-            wind = f"中心附近最大风力{power}级" if power else "中心附近最大风力"
-            if speed:
-                wind += f"（{speed}米/秒）"
-            bits.append(wind)
-        if strong:
-            bits.append(f"强度为{strong}")
-        if pressure:
-            bits.append(f"中心气压{pressure} hPa")
-        if movespeed or movedirection:
-            move = "将以"
-            if movespeed:
-                move += f"{movespeed}公里/小时的速度"
-            if movedirection:
-                move += f"向{movedirection}移动" if movespeed else f"向{movedirection}方向移动"
-            bits.append(move)
-        if jl:
-            bits.append(jl)
-        message_body = "，".join(bits) + "。"
-        message = f"{header}{message_body}"
-        return message
+        from utils.formatters.typhoon import format_typhoon_live_message
+        return format_typhoon_live_message(self, data)
 
     def _format_report_message(self, data: Dict[str, Any]) -> str:
-        """
-        格式化速报消息
-        格式：【机构名称地震信息】时间，地点发生X.X级地震，震源深度X公里
-        特殊处理：
-        - CENC根据infoTypeName显示为【中国地震台网中心自动测定】或【中国地震台网中心正式测定】
-        """
-        organization = data.get('organization', '')
-        magnitude = data.get('magnitude', 0)
-        # KMA 等：优先使用适配器写入的中文地名
-        place_name = (data.get('placename_zh') or '').strip() or data.get('place_name', '')
-        shock_time = data.get('shock_time', '')
-        # 上游无深度时不捏造（勿默认 10km）；0 表示极浅，保留
-        depth = None
-        if data.get('depth') is not None:
-            try:
-                depth_v = self._safe_float(data.get('depth'), -1.0)
-                if depth_v >= 0:
-                    depth = depth_v
-            except Exception:
-                depth = None
-        info_type = data.get('info_type', '')  # 获取infoTypeName字段（用于CENC）
-        source_type = str(data.get('source_type') or '').strip()
-        
-        place_name = self._localize_place_name(
-            place_name,
-            source_type,
-            data.get('latitude'),
-            data.get('longitude'),
-        )
-        
-        # 格式化时间
-        if not shock_time:
-            shock_time = timezone_utils.now_display_str()
-        
-        # 构建消息
-        # 格式：【机构名称地震信息】时间，地点发生X.X级地震，震源深度X公里
-        # 特殊处理：CENC 等（HKO/USGS 不再根据 infoTypeName、verify 区分标头）
-        message_parts = []
-        
-        # 机构名称：统一中文机构名，不带 Wolfx/EQSC 等数据源前缀
-        # CENC：一律「中国地震台网中心自动测定/正式测定」
-        if self._is_cenc_report_source(source_type, organization):
-            det = self._resolve_cenc_determination(data)
-            message_parts.append(f"【中国地震台网中心{det}】")
-        elif source_type in ("jma_eq", "wolfx_jma_eqlist", "eqsc_jma_report", "p2pquake"):
-            message_parts.append("【日本气象厅地震情报】")
-        elif source_type in (
-            "jma_tsunami",
-            "wolfx_jma_tsunami",
-            "eqsc_jma_tsunami",
-            "p2pquake_tsunami",
-        ):
-            # 海啸标头可能已含报次/级别，优先用 organization
-            if organization and "海啸" in organization:
-                message_parts.append(f"【{organization}】")
-            else:
-                message_parts.append("【日本气象厅海啸预警】")
-        elif source_type == "wolfx_jma_special_eq":
-            # 标头按 product（VYSE50/51/52/60）映射；定期解说 ≠ 临时警戒
-            org_special = (organization or "").strip() or jma_special_eq_organization(
-                data.get("wolfx_special_product")
-            )
-            message_parts.append(f"【{org_special}】")
-        elif source_type in ("cwa", "eqsc_cwa"):
-            message_parts.append("【台湾中央气象署地震信息】")
-        elif source_type in ("hko", "eqsc_hko"):
-            message_parts.append("【香港天文台地震信息】")
-        elif source_type in ("usgs", "eqsc_usgs"):
-            message_parts.append("【美国地质调查局地震信息】")
-        elif source_type in ("emsc", "eqsc_emsc"):
-            message_parts.append("【欧洲地中海地震中心地震信息】")
-        elif organization:
-            # 海啸类 / 已含完整语义后缀：直接用机构名，勿再拼「地震信息」
-            if (
-                data.get("is_tsunami")
-                or source_type in (
-                    "ntwc", "ptwc", "incois", "tsunami",
-                    "cwa_tsunami", "usgs_tsunami", "gdacs_tsunami",
-                    "海啸信息",
-                )
-                or "地震信息" in organization
-                or "地震情报" in organization
-                or "海啸" in organization
-                or "烈度速报" in organization
-                or "相关情报" in organization
-                or "火山情报" in organization
-                or "正式测定" in organization
-                or "自动测定" in organization
-            ):
-                message_parts.append(f"【{organization}】")
-            else:
-                message_parts.append(f"【{organization}地震信息】")
-        else:
-            message_parts.append("【地震信息】")
-        
-        # 时间
-        message_parts.append(shock_time)
+        from utils.formatters.report import format_report_message
+        return format_report_message(self, data)
 
-        # Wolfx 南海海槽/北海道三陆情报：标题 + 官方全文（text/notice/next/附录）
-        if source_type == "wolfx_jma_special_eq":
-            place = (place_name or "").strip()
-            desc = str(data.get("description") or "").strip()
-            if place:
-                message_parts.append(f"，{place}")
-            if desc and desc not in place:
-                message_parts.append(f"。{desc}")
-            return "".join(message_parts)
-        
-        # 海啸：NMEFC 备注全文优先；海外/JMA 用地点+震级+标题/摘要
-        if data.get('is_tsunami'):
-            remarks = (data.get('tsunami_remarks') or '').strip()
-            if remarks:
-                # 去掉备注开头重复的机构名，避免与【机构】时间，后的正文重复显示
-                org = data.get('organization', '')
-                base_org = "自然资源部海啸预警中心"
-                while True:
-                    stripped = False
-                    if org and remarks.startswith(org):
-                        remarks = remarks[len(org):].strip()
-                        stripped = True
-                    if base_org and remarks.startswith(base_org):
-                        remarks = remarks[len(base_org):].strip()
-                        stripped = True
-                    if not stripped:
-                        break
-                # 去掉开头重复的「海啸信息」（标题已有「海啸信息通报」）
-                while remarks == "海啸信息" or remarks.startswith("海啸信息 ") or remarks.startswith("海啸信息　"):
-                    if remarks == "海啸信息":
-                        remarks = ""
-                        break
-                    for prefix in ("海啸信息 ", "海啸信息　"):
-                        if remarks.startswith(prefix):
-                            remarks = remarks[len(prefix):].strip()
-                            break
-                # 正文中「签发： 海啸信息 据…」里的重复「海啸信息」去掉一处
-                if "签发： 海啸信息 " in remarks:
-                    remarks = remarks.replace("签发： 海啸信息 ", " ", 1)
-                # 海啸预警去掉「签发」二字（含「签发：」「签发： 」等）
-                remarks = remarks.replace("签发： ", " ").replace("签发：", "")
-                # 避免时间接时间：正文已有 shock_time，去掉「编号：」前整段「时间：…」
-                if remarks.startswith("时间：") and "编号：" in remarks:
-                    remarks = remarks[remarks.find("编号："):].strip()
-                # 删除「地图如下」类句子（整句去掉，不保留）
-                for phrase in (
-                    "地震位置图如下: ", "地震位置图如下：", "地震位置图如下: ", "地震位置图如下： ",
-                    "地图如下所示：", "地图如下所示: ", "地震位置图如下:", "地图如下所示： ",
-                ):
-                    remarks = remarks.replace(phrase, "").strip()
-                # 去掉结尾可能残留的「如下」类短句
-                for suffix in ("地震位置图如下:", "地震位置图如下：", "地图如下所示：", "地图如下所示:"):
-                    s = suffix.strip()
-                    if remarks.endswith(s):
-                        remarks = remarks[:-len(s)].strip()
-                    elif remarks.endswith(s + " "):
-                        remarks = remarks[: -(len(s) + 1)].strip()
-                # 去掉后置水位监测表格与说明，保留前面的通报正文
-                for marker in (
-                    "水位监测信息如下：",
-                    "水位监测信息如下:",
-                    "水位监测信息如下",
-                    "潮位监测信息如下：",
-                    "潮位监测信息如下:",
-                    "潮位监测信息如下",
-                ):
-                    idx = remarks.find(marker)
-                    if idx >= 0:
-                        remarks = remarks[:idx].strip()
-                        break
-                if remarks:
-                    message_parts.append(f"，{remarks}")
-            if not remarks:
-                st = str(source_type or "").strip().lower()
-                area = str(data.get("tsunami_area") or "").strip()
-                # JMA / P2P：WHEWS 的 place_name 已是「级别+浪高+区域」；
-                # Jian 扁平帧则 place=震源地名 + tsunami_area=预报区摘要
-                if st in (
-                    "jma_tsunami",
-                    "p2pquake_tsunami",
-                    "eqsc_jma_tsunami",
-                    "wolfx_jma_tsunami",
-                ):
-                    if place_name and magnitude > 0 and area:
-                        message_parts.append(f"，{place_name}发生{magnitude:.1f}级地震")
-                        if depth and depth > 0:
-                            message_parts.append(
-                                f"，震源深度{int(round(depth, 0))}公里"
-                            )
-                        message_parts.append(f"。{area}")
-                    elif place_name:
-                        message_parts.append(f"，{place_name}")
-                        if area and area not in place_name:
-                            message_parts.append(f"。{area}")
-                    elif area:
-                        message_parts.append(f"，{area}")
-                    extra = self._tsunami_overseas_extra_text(data)
-                    if extra and extra not in (place_name or "") and extra not in area:
-                        message_parts.append(f"。{extra}")
-                # NMEFC：震中 + 震级/深度 + 浪高/预报区（勿把整段预报当地名套「发生地震」）
-                elif st in ("tsunami", "海啸信息"):
-                    epi = (
-                        str(data.get("tsunami_warning_subtitle") or "").strip()
-                        or str(data.get("tsunami_place") or "").strip()
-                    )
-                    detail = (place_name or "").strip()
-                    if epi and magnitude > 0:
-                        message_parts.append(f"，{epi}发生{magnitude:.1f}级地震")
-                        if depth and depth > 0:
-                            message_parts.append(
-                                f"，震源深度{int(round(depth, 0))}公里"
-                            )
-                        rest = detail
-                        if rest.startswith(epi):
-                            rest = rest[len(epi) :].lstrip("。 ").strip()
-                        if rest:
-                            message_parts.append(f"。{rest}")
-                    elif detail:
-                        message_parts.append(f"，{detail}")
-                        if magnitude > 0:
-                            message_parts.append(f"发生{magnitude:.1f}级地震")
-                            if depth and depth > 0:
-                                message_parts.append(
-                                    f"，震源深度{int(round(depth, 0))}公里"
-                                )
-                    elif magnitude > 0:
-                        message_parts.append(f"，发生{magnitude:.1f}级地震")
-                elif magnitude <= 0 and place_name:
-                    message_parts.append(f"，{place_name}")
-                    if area and area not in place_name:
-                        message_parts.append(f"。{area}")
-                    extra = self._tsunami_overseas_extra_text(data)
-                    if extra and extra not in (place_name or ""):
-                        message_parts.append(f"。{extra}")
-                else:
-                    # NTWC / PTWC / INCOIS / USGS / CWA：地点 + 震级/深度 + 摘要（勿展示 WMO 产品码）
-                    if place_name and magnitude > 0:
-                        message_parts.append(f"，{place_name}发生{magnitude:.1f}级地震")
-                        if depth and depth > 0:
-                            message_parts.append(
-                                f"，震源深度{int(round(depth, 0))}公里"
-                            )
-                    elif place_name:
-                        message_parts.append(f"，{place_name}")
-                    if area and area not in (place_name or ""):
-                        message_parts.append(f"。{area}")
-                    extra = self._tsunami_overseas_extra_text(data)
-                    if extra and extra not in (place_name or "") and extra not in area:
-                        message_parts.append(f"。{extra}")
-            return "".join(message_parts)
-
-        # PTWC（太平洋海啸预警中心）海啸/信息：按字段顺序展示（与 CAP 类字段一致）
-        if data.get('source_type') == 'ptwc':
-            headline = (data.get('headline') or '').strip()
-            event = (data.get('event') or '').strip()
-            severity = (data.get('severity') or '').strip()
-            description = (data.get('description') or '').strip()
-            certainty = (data.get('certainty') or '').strip()
-            urgency = (data.get('urgency') or '').strip()
-            onset = (data.get('onset') or '').strip()
-            expires = (data.get('expires') or '').strip()
-            web = (data.get('web') or '').strip()
-            sender_name = (data.get('senderName') or '').strip()
-            mag_type = (data.get('magnitudeType') or '').strip()
-
-            if headline:
-                message_parts.append(f"，{headline}")
-            if event and event != headline:
-                message_parts.append(f"，{event}")
-
-            if place_name and magnitude > 0:
-                message_parts.append(f" - {place_name} M{magnitude:.1f}")
-            elif place_name:
-                message_parts.append(f" - {place_name}")
-            elif magnitude > 0:
-                message_parts.append(f" - M{magnitude:.1f}")
-
-            depth_int = int(round(depth, 0)) if depth is not None and depth >= 0 else None
-            if depth_int is not None:
-                message_parts.append(f" 深度{depth_int}公里")
-
-            if severity:
-                message_parts.append(f" ({severity})")
-            if mag_type:
-                message_parts.append(f" 震级类型 {mag_type}")
-
-            meta_bits = []
-            if certainty:
-                meta_bits.append(f"确定性 {certainty}")
-            if urgency:
-                meta_bits.append(f"紧急度 {urgency}")
-            if onset:
-                meta_bits.append(f"生效 {onset}")
-            if expires:
-                meta_bits.append(f"失效 {expires}")
-            if sender_name:
-                meta_bits.append(f"发送方 {sender_name}")
-            if meta_bits:
-                message_parts.append("，" + "，".join(meta_bits))
-
-            if description:
-                desc = re.sub(r'\s+', ' ', description).strip()
-                message_parts.append(f"。{desc}")
-
-            if web:
-                message_parts.append(f" {web}")
-
-            return "".join(message_parts)
-
-        # 地点和震级
-        if place_name and magnitude > 0:
-            message_parts.append(f"，{place_name}发生{magnitude:.1f}级地震")
-        elif place_name:
-            message_parts.append(f"，{place_name}发生地震")
-        elif magnitude > 0:
-            message_parts.append(f"，发生{magnitude:.1f}级地震")
-        
-        # 震源深度：仅上游有有效深度时展示（含 0=极浅）
-        if depth is not None and depth >= 0:
-            depth_int = int(round(depth, 0))
-            message_parts.append(f"，震源深度{depth_int}公里")
-        st_rep = data.get("source_type") or ""
-        self._append_epi_intensity_after_depth(message_parts, data, st_rep)
-        self._append_lg_intensity(message_parts, data)
-        self._append_jma_intensity_areas_detail(message_parts, data, st_rep)
-        # Wolfx jma_eqlist：官方 ForecastComment/Text（含海啸展望等）
-        if (st_rep or "").strip().lower() == "wolfx_jma_eqlist":
-            info = str(data.get("tsunami_info") or "").strip()
-            if not info:
-                raw = data.get("raw_data") if isinstance(data.get("raw_data"), dict) else {}
-                info = str(raw.get("info") or "").strip()
-            if info:
-                message_parts.append(f"。{info}")
-
-        return "".join(message_parts)
-    
     def _match_weather_image(self, weather_data: Dict[str, Any]) -> Optional[str]:
-        """气象预警图标：本地图库优先，没有再回退官方 NMC/中央台（及数据源 img）。"""
-        try:
-            from utils.weather_alarm_images import resolve_weather_alarm_image
-
-            return resolve_weather_alarm_image(weather_data if isinstance(weather_data, dict) else {})
-        except Exception as e:
-            logger.error(f"匹配气象预警图片时出错: {e}", exc_info=True)
-            return None
+        from utils.formatters.weather import _match_weather_image
+        return _match_weather_image(self, weather_data)
 
     def _format_weather_message(self, data: Dict[str, Any]) -> str:
-        """
-        格式化气象预警消息
-        格式：图片 【气象预警】 标题。时间，描述
-        """
-        title = (data.get('title', data.get('headline', '')) or '').strip()
-        effective = (data.get('shock_time', '') or '').strip()
-        description = (data.get('description', '') or '').strip()
-        source_type = str(data.get('source_type') or '').strip().lower()
-        if getattr(self.config.message_config, 'force_single_line', True):
-            title = title.replace('\n', ' ')
-            description = description.replace('\n', ' ')
-        if description:
-            description = re.sub(r'\s+', ' ', description).strip()
+        from utils.formatters.weather import format_weather_message
+        return format_weather_message(self, data)
 
-        if data.get("whews") or data.get("jian"):
-            prefix = "【中国气象局气象预警】"
-        else:
-            prefix = "【气象预警】"
-        parts = [prefix, title]
-
-        if effective:
-            parts.append(f"。{effective}")
-
-        if description:
-            parts.append(f"，{description}")
-
-        return "".join(parts)
-    
     def get_weather_image_path(self, parsed_data: Dict[str, Any]) -> Optional[str]:
-        """
-        获取气象预警图标路径/URL。
-        顺序：本地图库 → 官方 type 图床 → 数据源 img。
+        from utils.formatters.weather import get_weather_image_path
+        return get_weather_image_path(self, parsed_data)
 
-        Args:
-            parsed_data: 解析后的数据字典
-
-        Returns:
-            本地绝对路径或 https URL；未找到则返回 None
-        """
-        if parsed_data.get('type') != 'weather':
-            return None
-        raw_data = parsed_data.get('raw_data', {})
-        payload = dict(raw_data) if isinstance(raw_data, dict) else {}
-        # 顶层标题/类型补进查找载荷，避免 raw 缺字段时本地库 miss
-        for k in ("title", "headline", "description", "warning_type"):
-            v = parsed_data.get(k)
-            if v and k not in payload:
-                payload[k] = v
-        if parsed_data.get("warning_type") and not payload.get("type"):
-            payload["type"] = parsed_data.get("warning_type")
-        return self._match_weather_image(payload)
-    
     def _format_volcano_message(self, data: Dict[str, Any]) -> str:
-        """
-        格式化 JMA 火山情报消息
-        格式：【日本气象厅火山情报  title】volcano：description，name time发布
-        """
-        title = (data.get('title') or '').strip()
-        volcano = (data.get('volcano') or '').strip()
-        description = (data.get('description') or '').strip()
-        name = (data.get('name') or '').strip()
-        shock_time = (data.get('shock_time') or '').strip()
-        title = self._translate_text_if_needed(title)
-        volcano = self._translate_text_if_needed(volcano)
-        description = self._translate_text_if_needed(description)
-        name = self._translate_text_if_needed(name)
-        if getattr(self.config.message_config, 'force_single_line', True):
-            title = (title or '').replace('\n', ' ')
-            volcano = (volcano or '').replace('\n', ' ')
-            description = (description or '').replace('\n', ' ')
-            name = (name or '').replace('\n', ' ')
-        head = f"【日本气象厅火山情报  {title}】" if title else "【日本气象厅火山情报】"
-        volcano_part = f"{volcano}：" if volcano else ""
-        tail = f"，{name} {shock_time}发布".strip() if (name or shock_time) else "发布"
-        return f"{head}{volcano_part}{description}{tail}"
+        from utils.formatters.weather import format_volcano_message
+        return format_volcano_message(self, data)
 
     def _format_generic_message(self, data: Dict[str, Any]) -> str:
-        """格式化通用消息"""
-        organization = data.get('organization', '')
-        place_name = self._localize_place_name(
-            data.get('place_name', ''),
-            data.get('source_type', ''),
-            data.get('latitude'),
-            data.get('longitude'),
-        )
-        shock_time = data.get('shock_time', '')
-        
-        parts = [f"【{organization}】"]
-        if place_name:
-            parts.append(place_name)
-        if shock_time:
-            parts.append(shock_time)
-        
-        return " ".join(parts) if len(parts) > 1 else f"【{organization}】 数据更新"
-    
+        from utils.formatters.weather import format_generic_message
+        return format_generic_message(self, data)
+
+    def _tsunami_overseas_extra_text(self, data: Dict[str, Any]) -> str:
+        from utils.formatters.tsunami import _tsunami_overseas_extra_text
+        return _tsunami_overseas_extra_text(self, data)
+
+    def _get_tsunami_level_color(self, parsed_data: Dict[str, Any]) -> Optional[str]:
+        from utils.formatters.tsunami import _get_tsunami_level_color
+        return _get_tsunami_level_color(self, parsed_data)
+
+    def _get_weather_warning_color(self, parsed_data: Dict[str, Any]) -> str:
+        from utils.formatters.tsunami import _get_weather_warning_color
+        return _get_weather_warning_color(self, parsed_data)
+
+
     def get_message_color(self, message_type: str, parsed_data: Optional[Dict[str, Any]] = None) -> str:
         """
         获取消息颜色
@@ -1438,136 +479,3 @@ class MessageProcessor:
             # 默认颜色：绿色
             return '#01FF00'
 
-    def _tsunami_overseas_extra_text(self, data: Dict[str, Any]) -> str:
-        """海外/Jian 海啸字幕附加文：优先真实摘要，跳过 WMO 产品码类 headline。"""
-        def _is_product_code(text: str) -> bool:
-            s = (text or "").strip()
-            if not s:
-                return True
-            if re.fullmatch(r"\d{6,}", s):
-                return True
-            # WEAK53 / WECA42 / VTSE41 等
-            if re.fullmatch(r"[A-Z]{3,6}\d{0,4}", s, flags=re.IGNORECASE):
-                return True
-            return False
-
-        # 摘要优先（description / instruction），避免把产品码当正文
-        for key in ("tsunami_description", "description", "tsunami_instruction"):
-            raw = str(data.get(key) or "").strip()
-            if not raw or _is_product_code(raw):
-                continue
-            first = re.split(r"(?<=[.!?。！？])\s+", raw, maxsplit=1)[0].strip()
-            return self._translate_text_if_needed(first)
-
-        headline = str(data.get("tsunami_headline") or data.get("headline") or "").strip()
-        if headline and not _is_product_code(headline):
-            return self._translate_text_if_needed(headline)
-
-        title = str(data.get("tsunami_warning_title") or data.get("title") or "").strip()
-        if title and not _is_product_code(title) and "·" in title:
-            # CWA「海嘯警報 · 地点」类标题：级别段可作补充
-            left = title.split("·", 1)[0].strip()
-            if left:
-                return self._translate_text_if_needed(left)
-        return ""
-
-    def _get_tsunami_level_color(self, parsed_data: Dict[str, Any]) -> Optional[str]:
-        """海啸级别着色：NMEFC 色级 / 海外英文级 / JMA 警报种类；信息级返回 None。"""
-        raw_en = (parsed_data.get("tsunami_level_raw") or "").strip()
-        raw_level = (
-            parsed_data.get("tsunami_warning_level")
-            or parsed_data.get("tsunami_level")
-            or raw_en
-            or ""
-        ).strip()
-        if not raw_level and not raw_en:
-            return None
-        key_en = re.sub(r"[\s_\-]+", "", raw_en).lower()
-        # 海外原级优先：Warning/Alert 作红档
-        if key_en in ("warning", "alert", "majorwarning", "threat"):
-            return "#FF0000"
-        if key_en in ("watch",):
-            return "#FFFF00"
-        if key_en in ("advisory",):
-            return "#00BFFF"
-        if key_en in (
-            "information",
-            "info",
-            "cancellation",
-            "cancel",
-            "cancelled",
-            "canceled",
-        ):
-            return None
-        # 中文/日文展示级
-        if any(x in raw_level for x in ("解除", "信息", "予報", "预报")):
-            return None
-        if "红" in raw_level or "大津波" in raw_level or "大海啸" in raw_level:
-            return "#FF0000"
-        if "橙" in raw_level or (
-            ("警報" in raw_level or "警报" in raw_level)
-            and "大" not in raw_level
-            and "注意" not in raw_level
-        ):
-            return "#FF8C00"
-        if "黄" in raw_level or "注意" in raw_level:
-            return "#FFFF00"
-        if "蓝" in raw_level or "咨询" in raw_level:
-            return "#00BFFF"
-        return None
-    
-    def _get_weather_warning_color(self, parsed_data: Dict[str, Any]) -> str:
-        """
-        根据气象预警等级取字体色（红/橙/黄/蓝）。
-        优先复用 geo_utils.extract_weather_level（文案 + 中央台 p00 码 + weather_level），
-        避免精简入库后仅剩 place_name/warning_type 时退回默认黄。
-        """
-        DEFAULT_WEATHER_COLOR = '#FFF500'  # 黄色
-        color_by_level = {
-            'red': '#FF0000',
-            'orange': '#FF8C00',
-            'yellow': '#FFFF00',
-            'blue': '#00BFFF',
-        }
-        try:
-            from utils.geo_utils import extract_weather_level
-
-            level = extract_weather_level(parsed_data or {})
-            if level in color_by_level:
-                color = color_by_level[level]
-                logger.info(f"气象预警颜色: level={level} -> {color}")
-                return color
-
-            # 兼容旧路径：仅 raw_data 文案能匹配时
-            raw_data = parsed_data.get('raw_data', {}) if isinstance(parsed_data, dict) else {}
-            if not isinstance(raw_data, dict):
-                raw_data = {}
-            for text in (
-                raw_data.get('headline'),
-                raw_data.get('title'),
-                raw_data.get('description'),
-                (parsed_data or {}).get('place_name'),
-                (parsed_data or {}).get('title'),
-            ):
-                if not text:
-                    continue
-                match = re.search(r'(红色|橙色|黄色|蓝色|白色)预警', str(text))
-                if not match:
-                    continue
-                cn_map = {
-                    '红色': '#FF0000',
-                    '橙色': '#FF8C00',
-                    '黄色': '#FFFF00',
-                    '蓝色': '#00BFFF',
-                    '白色': '#FFFFFF',
-                }
-                color = cn_map.get(match.group(1))
-                if color:
-                    logger.info(f"气象预警颜色(文案): {match.group(1)} -> {color}")
-                    return color
-
-            logger.debug("无法提取气象预警颜色，使用默认黄色")
-            return DEFAULT_WEATHER_COLOR
-        except Exception as e:
-            logger.error(f"获取气象预警颜色失败: {e}")
-            return DEFAULT_WEATHER_COLOR

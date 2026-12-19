@@ -1,0 +1,34 @@
+{
+  "id": "fixture-p2p-tsunami-001",
+  "code": 552,
+  "cancelled": false,
+  "time": "2024/01/01 12:00:00",
+  "issue": {
+    "time": "2024/01/01 12:05:00",
+    "type": "津波予報"
+  },
+  "areas": [
+    {
+      "name": "北海道太平洋沿岸中部",
+      "grade": "Watch",
+      "maxHeight": {
+        "description": "１ｍ",
+        "value": 1
+      },
+      "firstHeight": {
+        "arrivalTime": "12:10:00"
+      }
+    },
+    {
+      "name": "岩手県",
+      "grade": "Watch",
+      "maxHeight": {
+        "description": "１ｍ",
+        "value": 1
+      },
+      "firstHeight": {
+        "arrivalTime": "ただちに到達"
+      }
+    }
+  ]
+}
