@@ -13,8 +13,8 @@ AUTO_UPDATE_MANIFEST_URL_DEFAULT = (
 
 CHANGELOG_TEXT = """版本 2.11.1
 
-1、Jian Project API删除已下架数据源
-2、配置迁移清理对应遗留项；优先级对齐现行公开 /all"""
+1、Jian Project API 删除已下架数据源
+2、主数据源新增 EQSC"""
 
 APP_DECLARATION_TEXT = (
     "本软件依托第三方接口获取数据，内容时效性、准确性不作保证\n"
