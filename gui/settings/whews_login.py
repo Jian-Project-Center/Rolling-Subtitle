@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""设置页：WeJet WAuth 浏览器统一登录。"""
+"""设置页：Whews WAuth 浏览器统一登录。"""
 from __future__ import annotations
 
 from PyQt5.QtCore import QObject, QThread, pyqtSignal
@@ -11,7 +11,7 @@ from gui.qt_light_theme import show_info, show_warning
 logger = get_logger()
 
 class _WAuthLoginWorker(QObject):
-    """后台执行 WeJet WAuth 浏览器登录，避免卡住设置窗口。"""
+    """后台执行 Whews WAuth 浏览器登录，避免卡住设置窗口。"""
 
     finished = pyqtSignal(object)
     progress = pyqtSignal(str)
@@ -32,7 +32,7 @@ class _WAuthLoginWorker(QObject):
 
 
 def on_whews_unified_login(win) -> None:
-    """打开浏览器完成 WeJet WAuth 统一登录，自动填入 wat_ 令牌。"""
+    """打开浏览器完成 Whews WAuth 统一登录，自动填入 wat_ 令牌。"""
     if getattr(win, "_whews_login_worker", None) is not None:
         show_info(
             win,
@@ -40,7 +40,7 @@ def on_whews_unified_login(win) -> None:
             "正在等待浏览器完成登录。\n"
             "请确认浏览器最终跳转到本地回调页：\n"
             "http://127.0.0.1:18765/callback\n"
-            "（仅登录 WeJet 个人中心不算完成统一登录）",
+            "（仅登录 Whews 个人中心不算完成统一登录）",
         )
         return
     btn = getattr(win, "whews_login_btn", None)
@@ -89,7 +89,7 @@ def on_whews_unified_login(win) -> None:
                     show_info(
                         win,
                         "成功",
-                        f"{message}\n令牌已写入并保存；将主数据源选为 WeJet 并保存后即可生效。",
+                        f"{message}\n令牌已写入并保存；将主数据源选为 Whews 并保存后即可生效。",
                     )
                 else:
                     win._mark_settings_dirty()

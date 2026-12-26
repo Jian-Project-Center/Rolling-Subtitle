@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""数据源设置页辅助源面板（Wolfx / EQSC / P2P / Pancakes）。"""
+"""数据源设置页辅助源面板（Wolfx / P2P / Pancakes）。"""
 from __future__ import annotations
 
 from PyQt5.QtWidgets import (
@@ -24,6 +24,7 @@ from config import (
     DATA_PROVIDER_WHEWS,
     DATA_PROVIDER_JIAN,
     DATA_PROVIDER_CAPQHT,
+    DATA_PROVIDER_EQSC,
     CAPQHT_MASTER_KEY,
     CAPQHT_SUB_SOURCE_SPECS,
     CAPQHT_SHORT_TO_PARSE_FLAG,
@@ -44,7 +45,6 @@ from config import (
     WOLFX_CENC_EQLIST_URL,
     WOLFX_JMA_EQLIST_URL,
     NOWQUAKE_CENCINT_WSS_URL,
-    EQSC_WS_URL,
     PANCAKES_WS_ALL_URL,
     pancakes_master_enabled,
     sync_weather_source_to_provider,
@@ -57,7 +57,7 @@ def _ui():
 
 
 def build_aux_panels(win, scroll_layout) -> None:
-    """辅助数据源总开关 + Wolfx / EQSC / P2P / Pancakes。"""
+    """辅助数据源总开关 + Wolfx / P2P / Pancakes。"""
     w = _ui()
     _FittingScrollArea = w._FittingScrollArea
     _prepare_scroll_body = w._prepare_scroll_body
@@ -84,7 +84,7 @@ def build_aux_panels(win, scroll_layout) -> None:
     jian_typhoon_poll_sources = [
     (JIAN_TYPHOON_HTTP, "Jian Project 台风实况"),
     ]
-    # ---------- 辅助数据源（总开关 + Wolfx/EQSC/P2P 全部展开） ----------
+    # ---------- 辅助数据源（总开关 + Wolfx/P2P/Pancakes 全部展开） ----------
     group_aux_provider = QGroupBox("辅助数据源")
     _prep_groupbox(group_aux_provider)
     gap_layout = QVBoxLayout(group_aux_provider)
@@ -117,13 +117,6 @@ def build_aux_panels(win, scroll_layout) -> None:
     aw_layout = QVBoxLayout(win.aux_panel_wolfx)
     aw_layout.setContentsMargins(0, 0, 0, 0)
     aw_layout.setSpacing(SPACING_BLOCK)
-
-    win.aux_panel_eqsc = QWidget()
-    apply_light_palette(win.aux_panel_eqsc, COLOR_PAGE_BG, COLOR_TEXT)
-    win.aux_panel_eqsc.setAttribute(Qt.WA_StyledBackground, True)
-    ae_layout = QVBoxLayout(win.aux_panel_eqsc)
-    ae_layout.setContentsMargins(0, 0, 0, 0)
-    ae_layout.setSpacing(SPACING_BLOCK)
 
     win.aux_panel_p2p = QWidget()
     apply_light_palette(win.aux_panel_p2p, COLOR_PAGE_BG, COLOR_TEXT)
@@ -295,108 +288,6 @@ def build_aux_panels(win, scroll_layout) -> None:
         status_disconnected_text="未启用",
     )
 
-    # EQSC 面板
-    group_eqsc = QGroupBox("EQSC")
-    _prep_groupbox(group_eqsc)
-    ge_layout = QVBoxLayout(group_eqsc)
-    ge_layout.setContentsMargins(*GROUP_MARGINS)
-    ge_layout.setSpacing(GROUP_SPACING)
-    eqsc_hint = QLabel(
-        '辅助数据源。密钥请在 '
-        '<a href="https://equake.top/auth" style="color: #3B82F6;">equake.top/auth</a>'
-        ' 申请，粘贴下方并点「连接」；下方勾选订阅内容。'
-    )
-    eqsc_hint.setOpenExternalLinks(True)
-    _set_widget_style(eqsc_hint, STYLE_HINT)
-    eqsc_hint.setWordWrap(True)
-    ge_layout.addWidget(eqsc_hint)
-
-    eqsc_token_label = QLabel("EQSC 登录密钥：")
-    _set_widget_style(eqsc_token_label, STYLE_LABEL)
-    ge_layout.addWidget(eqsc_token_label)
-    eqsc_token_row = QHBoxLayout()
-    eqsc_token_row.setSpacing(8)
-    win.eqsc_login_token_entry = QLineEdit()
-    win.eqsc_login_token_entry.setPlaceholderText("在 equake.top/auth 申请的登录密钥")
-    win.eqsc_login_token_entry.setEchoMode(QLineEdit.Password)
-    win.eqsc_login_token_entry.setText(
-        getattr(win.config.ws_config, "eqsc_login_token", "") or ""
-    )
-    _set_widget_style(win.eqsc_login_token_entry, STYLE_LINEEDIT)
-    win.eqsc_login_token_entry.setToolTip(
-        "仅填写登录密钥；软件内部自动换取 AccessToken，用于 WebSocket 鉴权与按需 HTTP（如烈度详情）。"
-    )
-    win.eqsc_login_token_entry.textChanged.connect(
-        lambda _text: win._refresh_eqsc_auth_status_label(force=True)
-    )
-    eqsc_token_row.addWidget(win.eqsc_login_token_entry, 1)
-    win.eqsc_auth_btn = QPushButton("连接")
-    _set_widget_style(win.eqsc_auth_btn, STYLE_AUDIO_COMPACT_BTN)
-    win.eqsc_auth_btn.setToolTip("测试登录密钥并完成连接")
-    win.eqsc_auth_btn.clicked.connect(win._on_eqsc_auth_test_clicked)
-    eqsc_token_row.addWidget(win.eqsc_auth_btn)
-    ge_layout.addLayout(eqsc_token_row)
-    win.eqsc_auth_status_label = QLabel("请输入登录密钥")
-    _set_widget_style(win.eqsc_auth_status_label, STYLE_HINT)
-    win.eqsc_auth_status_label.setWordWrap(True)
-    ge_layout.addWidget(win.eqsc_auth_status_label)
-    win._refresh_eqsc_auth_status_label(force=True)
-
-    win._add_source_checkbox(
-        group_eqsc,
-        EQSC_WS_URL,
-        "EQSC WebSocket",
-        default_value=False,
-        status_key=EQSC_WS_URL,
-        status_tooltip="连接状态：已连接 / 未连接（wss://equake.top/v1v1）",
-        status_connected_text="已连接",
-        status_disconnected_text="未连接",
-    )
-
-    eqsc_status_col_w = 88
-
-    def _eqsc_parse_row(parse_key: str, title: str, default: bool = True) -> QCheckBox:
-        """创建 EQSC 解析范围复选框行。"""
-        cb = QCheckBox(title)
-        cb.setChecked(getattr(win.config.message_config, parse_key, default))
-        _set_widget_style(cb, STYLE_CHECKBOX_SOURCE)
-        st = QLabel("未解析")
-        st.setMinimumWidth(eqsc_status_col_w)
-        st.setFixedWidth(eqsc_status_col_w)
-        _set_widget_style(st, STYLE_STATUS_NEUTRAL)
-        st.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        st.setToolTip("解析状态：本会话已解析到该源数据（含 initial；过期未上屏也算） / 尚未解析")
-        win.source_parse_labels[parse_key] = st
-        win.source_status_texts[parse_key] = (
-            "已解析",
-            "未解析",
-            "解析状态：本会话已解析到该源数据（含 initial；过期未上屏也算） / 尚未解析",
-        )
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.addWidget(cb)
-        row.addStretch()
-        row.addWidget(st)
-        ge_layout.addLayout(row)
-        cb.stateChanged.connect(win._update_parse_status_labels)
-        return cb
-
-    win.eqsc_parse_jma_eew_cb = _eqsc_parse_row("eqsc_parse_jma_eew", "JMA 紧急地震速报")
-    win.eqsc_parse_cea_cb = _eqsc_parse_row("eqsc_parse_cea", "CEA 地震预警")
-    win.eqsc_parse_cea_pr_cb = _eqsc_parse_row("eqsc_parse_cea_pr", "CEA 省局地震预警")
-    win.eqsc_parse_cwa_eew_cb = _eqsc_parse_row("eqsc_parse_cwa_eew", "CWA 地震预警")
-    win.eqsc_parse_jma_report_cb = _eqsc_parse_row("eqsc_parse_jma_report", "JMA 地震情报")
-    win.eqsc_parse_jma_tsunami_cb = _eqsc_parse_row("eqsc_parse_jma_tsunami", "JMA 海啸情报")
-    win.eqsc_parse_cenc_cb = _eqsc_parse_row("eqsc_parse_cenc", "CENC 地震列表")
-    win.eqsc_parse_cenc_ir_cb = _eqsc_parse_row("eqsc_parse_cenc_ir", "CENC 烈度速报")
-    win.eqsc_parse_cwa_cb = _eqsc_parse_row("eqsc_parse_cwa", "CWA 地震列表")
-    win.eqsc_parse_hko_cb = _eqsc_parse_row("eqsc_parse_hko", "HKO 地震列表")
-    win.eqsc_parse_usgs_cb = _eqsc_parse_row("eqsc_parse_usgs", "USGS 地震列表")
-    win.eqsc_parse_emsc_cb = _eqsc_parse_row("eqsc_parse_emsc", "EMSC 地震列表")
-    win.eqsc_parse_typhoon_cb = _eqsc_parse_row("eqsc_parse_typhoon", "NMC 台风")
-    win.eqsc_parse_volcano_cb = _eqsc_parse_row("eqsc_parse_volcano", "JMA 火山", default=False)
-    ae_layout.addWidget(group_eqsc)
-
     # PancakesAPI 面板
     group_pancakes = QGroupBox("PancakesAPI")
     _prep_groupbox(group_pancakes)
@@ -506,7 +397,6 @@ def build_aux_panels(win, scroll_layout) -> None:
     win._add_http_poll_interval_grid(gt_layout, jian_typhoon_poll_sources)
 
     aux_container_layout.addWidget(win.aux_panel_wolfx)
-    aux_container_layout.addWidget(win.aux_panel_eqsc)
     aux_container_layout.addWidget(win.aux_panel_p2p)
     aux_container_layout.addWidget(win.aux_panel_pancakes)
     scroll_layout.addWidget(win.aux_panels_container)
@@ -521,6 +411,8 @@ def build_aux_panels(win, scroll_layout) -> None:
         win.radio_provider_whews.setChecked(True)
     elif provider == DATA_PROVIDER_CAPQHT:
         win.radio_provider_capqht.setChecked(True)
+    elif provider == DATA_PROVIDER_EQSC and hasattr(win, "radio_provider_eqsc"):
+        win.radio_provider_eqsc.setChecked(True)
     else:
         win.radio_provider_jian.setChecked(True)
 

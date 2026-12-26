@@ -4,16 +4,18 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 import os
+import sys
+import threading
+import time
 from typing import Any, Optional
 
 from PyQt5.QtWidgets import QApplication, QSystemTrayIcon
 from PyQt5.QtCore import QTimer, Qt
 
-import time
-
 from utils.logger import get_logger
+from utils.desktop_notify import set_tray_icon_provider
+from data_sources import WebSocketManager, HTTPPollingManager
 from gui.message_manager import MessageItem
 from gui.qt_light_theme import show_info, show_warning, show_critical
 

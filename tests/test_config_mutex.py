@@ -10,6 +10,7 @@ import pytest
 
 from config import (
     DATA_PROVIDER_CAPQHT,
+    DATA_PROVIDER_EQSC,
     DATA_PROVIDER_JIAN,
     DATA_PROVIDER_WHEWS,
     enforce_jma_report_mutex,
@@ -33,6 +34,7 @@ def _jma_cfg(**kwargs):
         "jian_parse_jma": False,
         "whews_parse_jma": False,
         "capqht_parse_jma_report": False,
+        "eqsc_parse_jma_report": False,
         "p2pquake_parse_551": False,
     }
     base.update(kwargs)
@@ -49,6 +51,9 @@ def _jma_cfg(**kwargs):
         ("whews", DATA_PROVIDER_WHEWS),
         ("capqht", DATA_PROVIDER_CAPQHT),
         ("capquake", DATA_PROVIDER_CAPQHT),
+        ("eqsc", DATA_PROVIDER_EQSC),
+        ("equake", DATA_PROVIDER_EQSC),
+        ("equake.top", DATA_PROVIDER_EQSC),
         ("", DATA_PROVIDER_JIAN),
         ("unknown", DATA_PROVIDER_JIAN),
         (None, DATA_PROVIDER_JIAN),
@@ -109,11 +114,61 @@ def test_sync_weather_capqht_closes_both():
     assert cfg.whews_parse_weatheralarm is False
 
 
+def test_sync_weather_eqsc_closes_both():
+    cfg = _weather_cfg(jian_parse_weather=True, whews_parse_weatheralarm=True)
+    assert sync_weather_source_to_provider(cfg, DATA_PROVIDER_EQSC) == ""
+    assert cfg.jian_parse_weather is False
+    assert cfg.whews_parse_weatheralarm is False
+
+
+def test_sync_weather_capqht_then_restore_to_jian():
+    """切到 CAPQHT 会暂关勾选，但切回 Jian/Whews 时应按意向恢复。"""
+    cfg = _weather_cfg(jian_parse_weather=True)
+    assert sync_weather_source_to_provider(cfg, DATA_PROVIDER_CAPQHT) == ""
+    assert cfg.jian_parse_weather is False
+    assert getattr(cfg, "_weather_wanted", False) is True
+    assert sync_weather_source_to_provider(cfg, DATA_PROVIDER_JIAN) == "jian"
+    assert cfg.jian_parse_weather is True
+    assert cfg.whews_parse_weatheralarm is False
+
+
+def test_sync_weather_eqsc_then_restore_to_jian():
+    cfg = _weather_cfg(jian_parse_weather=True)
+    assert sync_weather_source_to_provider(cfg, DATA_PROVIDER_EQSC) == ""
+    assert getattr(cfg, "_weather_wanted", False) is True
+    assert sync_weather_source_to_provider(cfg, DATA_PROVIDER_JIAN) == "jian"
+    assert cfg.jian_parse_weather is True
+
+
+def test_sync_weather_capqht_then_restore_to_whews():
+    cfg = _weather_cfg(whews_parse_weatheralarm=True)
+    assert sync_weather_source_to_provider(cfg, DATA_PROVIDER_CAPQHT) == ""
+    assert sync_weather_source_to_provider(cfg, DATA_PROVIDER_WHEWS) == "whews"
+    assert cfg.whews_parse_weatheralarm is True
+    assert cfg.jian_parse_weather is False
+
+
+def test_sync_weather_explicit_wanted_false_stays_off():
+    cfg = _weather_cfg(jian_parse_weather=True)
+    sync_weather_source_to_provider(cfg, DATA_PROVIDER_CAPQHT)
+    assert sync_weather_source_to_provider(
+        cfg, DATA_PROVIDER_JIAN, weather_wanted=False
+    ) == ""
+    assert cfg.jian_parse_weather is False
+
+
 def test_jma_mutex_prefer_main():
     cfg = _jma_cfg(jian_parse_jma=True, p2pquake_parse_551=True)
     assert enforce_jma_report_mutex(cfg, prefer="main") == "main"
     assert cfg.p2pquake_parse_551 is False
     assert cfg.jian_parse_jma is True
+
+
+def test_jma_mutex_prefer_main_eqsc():
+    cfg = _jma_cfg(eqsc_parse_jma_report=True, p2pquake_parse_551=True)
+    assert enforce_jma_report_mutex(cfg, prefer="main") == "main"
+    assert cfg.p2pquake_parse_551 is False
+    assert cfg.eqsc_parse_jma_report is True
 
 
 def test_jma_mutex_prefer_p2p():

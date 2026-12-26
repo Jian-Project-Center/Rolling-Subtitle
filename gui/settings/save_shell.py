@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 
 from PyQt5.QtWidgets import QMessageBox, QDialog
-from PyQt5.QtCore import QTimer
+from PyQt5.QtCore import QTimer, Qt
 
 from utils.logger import get_logger
 from gui.qt_light_theme import show_info, show_warning, show_critical, styled_message_box
@@ -267,10 +267,10 @@ def close_event(win, event):
     if getattr(win, "_settings_dirty", False) and win._is_auto_save_enabled():
         if win._save_all_settings(show_success_message=False):
             win._settings_dirty = False
-            super().closeEvent(event)
+            QDialog.closeEvent(win, event)
             return
     if not getattr(win, "_settings_dirty", False):
-        super().closeEvent(event)
+        QDialog.closeEvent(win, event)
         return
     msg = styled_message_box(win)
     msg.setWindowTitle("未保存的修改")
@@ -284,17 +284,18 @@ def close_event(win, event):
     if clicked == save_btn:
         if win._save_all_settings(show_success_message=False):
             win._settings_dirty = False
-            super().closeEvent(event)
+            QDialog.closeEvent(win, event)
         else:
             event.ignore()
     elif clicked == discard_btn:
         win._settings_dirty = False
-        super().closeEvent(event)
+        QDialog.closeEvent(win, event)
     else:
         event.ignore()
 def show_event(win, event):
     """窗口显示时的事件处理，确保窗口不超出屏幕"""
-    super().showEvent(event)
+    # 自由函数里不能用 super()（无 __class__ cell），须显式调 QDialog
+    QDialog.showEvent(win, event)
     # 在显示后再次调整窗口位置和大小，确保不超出屏幕
     win._adjust_window_to_screen()
     if win.notebook.currentIndex() == win._data_source_tab_index:
@@ -311,4 +312,4 @@ def hide_event(win, event):
     """窗口隐藏或关闭时停止自定义数据源状态刷新定时器"""
     win._status_refresh_timer.stop()
     win._custom_source_status_timer.stop()
-    super().hideEvent(event)
+    QDialog.hideEvent(win, event)

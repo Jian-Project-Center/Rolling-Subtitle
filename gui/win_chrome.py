@@ -92,7 +92,7 @@ def handle_windows_nc_message(win, message):
     if bool(getattr(win.config.gui_config, "borderless", False)):
         return None
 
-    if m == _WM_NCLBUTTONDBLCLK and wp == win._HTCAPTION:
+    if m == _WM_NCLBUTTONDBLCLK and wp == _HTCAPTION:
         try:
             if win.isMaximized():
                 win.showNormal()
@@ -102,7 +102,7 @@ def handle_windows_nc_message(win, message):
             pass
         return True, 0
 
-    if m == _WM_NCLBUTTONDOWN and wp == win._HTCAPTION:
+    if m == _WM_NCLBUTTONDOWN and wp == _HTCAPTION:
         user32 = win._win_user32()
         if user32 is None:
             return None

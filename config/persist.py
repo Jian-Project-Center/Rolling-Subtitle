@@ -159,7 +159,7 @@ def _get_full_config_dict(cfg) -> Dict[str, Any]:
             'strong_felt_stage1_ms': getattr(cfg.message_config, 'strong_felt_stage1_ms', 1500),
             'strong_felt_stage2_ms': getattr(cfg.message_config, 'strong_felt_stage2_ms', 2500),
             'alert_flash_interval_ms': getattr(cfg.message_config, 'alert_flash_interval_ms', 400),
-            # WeJet 子源解析开关
+            # Whews 子源解析开关
             'whews_parse_jma_eew': getattr(cfg.message_config, 'whews_parse_jma_eew', True),
             'whews_parse_jma': getattr(cfg.message_config, 'whews_parse_jma', True),
             'whews_parse_cwa_eew': getattr(cfg.message_config, 'whews_parse_cwa_eew', True),
@@ -277,6 +277,10 @@ def _get_full_config_dict(cfg) -> Dict[str, Any]:
             'whews_cea_app_id': getattr(cfg.ws_config, 'whews_cea_app_id', '') or '',
             'whews_cea_app_secret': getattr(cfg.ws_config, 'whews_cea_app_secret', '') or '',
             'eqsc_login_token': getattr(cfg.ws_config, 'eqsc_login_token', '') or '',
+            'eqsc_refresh_token': getattr(cfg.ws_config, 'eqsc_refresh_token', '') or '',
+            'eqsc_refresh_expire_at': float(
+                getattr(cfg.ws_config, 'eqsc_refresh_expire_at', 0) or 0
+            ),
             'jian_login_token': getattr(cfg.ws_config, 'jian_login_token', '') or '',
             'jian_refresh_token': getattr(cfg.ws_config, 'jian_refresh_token', '') or '',
             'jian_refresh_expire_at': float(
@@ -584,6 +588,7 @@ def load_config(cfg) -> bool:
             cfg.enabled_sources[JIAN_MASTER_KEY] = True
             cfg.enabled_sources[WHEWS_MASTER_KEY] = False
             cfg.enabled_sources[CAPQHT_MASTER_KEY] = False
+            cfg.enabled_sources[EQSC_WS_URL] = False
             cfg.data_provider = DATA_PROVIDER_JIAN
             logger.info("配置文件中没有数据源配置，使用默认配置（Jian Project）")
         else:
@@ -624,7 +629,7 @@ def load_config(cfg) -> bool:
         if removed_ws:
             logger.info(f"URL 规范化后再次清理非公开 WebSocket 数据源: {removed_ws}")
 
-        # WeJet 主备对调：旧默认 api.2v8.cn → api.beecld.com（一次性）
+        # Whews 主备对调：旧默认 api.2v8.cn → api.beecld.com（一次性）
         raw_host_schema = config_data.get("WHEWS_HOST_SCHEMA", 1)
         whews_host_migrated = cfg._migrate_whews_host_primary_swap(raw_host_schema)
         
@@ -652,7 +657,7 @@ def load_config(cfg) -> bool:
                     if legacy_jian_settings_removed:
                         logger.info("已清理 settings.json 中遗留的 Jian Project 配置并写回")
                     elif whews_host_migrated:
-                        logger.info("已写回 WeJet 主备对调后的主机配置")
+                        logger.info("已写回 Whews 主备对调后的主机配置")
                     else:
                         logger.info("已补全缺失配置项并写回，保留用户自定义设置")
                 else:
@@ -746,6 +751,7 @@ def _apply_default_config(cfg):
     cfg.enabled_sources[JIAN_MASTER_KEY] = True
     cfg.enabled_sources[WHEWS_MASTER_KEY] = False
     cfg.enabled_sources[CAPQHT_MASTER_KEY] = False
+    cfg.enabled_sources[EQSC_WS_URL] = False
     cfg.data_provider = DATA_PROVIDER_JIAN
     cfg._ensure_jian_source_defaults()
     cfg._ensure_wolfx_source_defaults()

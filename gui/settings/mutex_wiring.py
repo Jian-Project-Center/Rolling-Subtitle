@@ -16,7 +16,7 @@ def wire_weather_source_mutex(win):
         ("jian_parse_weather_cb", "jian_parse_weather"),
         ("whews_parse_weatheralarm_cb", "whews_parse_weatheralarm"),
     ]
-    tip = "气象预警全局仅能启用一个数据源（Jian / WeJet 互斥）；切换主数据源时会一并切换"
+    tip = "气象预警全局仅能启用一个数据源（Jian / Whews 互斥）；切换主数据源时会一并切换"
     for cb_attr, _flag in specs:
         cb = getattr(win, cb_attr, None)
         if cb is None:
@@ -93,19 +93,31 @@ def apply_jma_report_mutex_to_ui(win, prefer: str = "main"):
     finally:
         win._jma_report_mutex_sync = False
 def on_weather_source_mutex_changed(win, active_attr: str, specs: List[Tuple[str, str]]):
-    """勾选一个气象源时自动关闭其余气象源。"""
+    """勾选一个气象源时自动关闭其余气象源；并维护「气象意向」供主源切换恢复。"""
     if getattr(win, "_weather_mutex_sync", False):
         return
     cb = getattr(win, active_attr, None)
-    if cb is None or not cb.isChecked():
+    if cb is None:
         return
-    win._weather_mutex_sync = True
-    try:
-        for cb_attr, _flag in specs:
-            if cb_attr == active_attr:
-                continue
-            other = getattr(win, cb_attr, None)
-            if other is not None and other.isChecked():
-                other.setChecked(False)
-    finally:
-        win._weather_mutex_sync = False
+    if cb.isChecked():
+        win._weather_wanted = True
+        win._weather_mutex_sync = True
+        try:
+            for cb_attr, _flag in specs:
+                if cb_attr == active_attr:
+                    continue
+                other = getattr(win, cb_attr, None)
+                if other is not None and other.isChecked():
+                    other.setChecked(False)
+        finally:
+            win._weather_mutex_sync = False
+        return
+    # 用户在主源面板主动取消：清除意向（主源切换过程中的清空除外）
+    if getattr(win, "_weather_provider_sync", False):
+        return
+    any_on = any(
+        (other := getattr(win, cb_attr, None)) is not None and other.isChecked()
+        for cb_attr, _flag in specs
+    )
+    if not any_on:
+        win._weather_wanted = False

@@ -746,6 +746,9 @@ def apply_performance_preset(config, mode: str) -> Dict[str, Any]:
     config._sync_p2pquake_http_with_wss()
     config._ensure_jian_source_defaults()
     config._ensure_wolfx_source_defaults()
+    # 预设可能关掉 EQSC_WS_URL；按当前主数据源重新对齐主源 master
+    if hasattr(config, "_sync_main_provider_master_flags"):
+        config._sync_main_provider_master_flags()
 
     from config import (
         DATA_PROVIDER_JIAN,

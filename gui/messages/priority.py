@@ -14,7 +14,7 @@ logger = get_logger()
 
 # 数据源优先级定义（数字越小越靠前）
 # 预警仍为 0（进 warning 缓冲）；速报轮播对齐 Jian /all 快照键序（见 api/all.php）
-# /all：weather → nmefc-tsunami → cea… → … → jma-volcano → usgs-volcano → usgs-tsunami
+# /all：weather → nmefc-tsunami → cea… → jma-tsunami → … → usgs/emsc/gfz
 # 台风不在 /all，放队尾
 
 # Jian /all 全数据流顺序（短名 → 已映射为内部 source_type）
@@ -24,6 +24,7 @@ _ALL_STREAM_ORDER: List[str] = [
     "tsunami",  # nmefc-tsunami
     # 地震预警（warning 缓冲，priority=0）
     "cea",
+    "cea-pr",
     "cwa-eew",
     "jma",  # jma-eew
     "sa",
@@ -36,53 +37,30 @@ _ALL_STREAM_ORDER: List[str] = [
     "shanxi",
     "beijing",
     "cwa",
-    "cwa_tsunami",
     "jma_eq",  # jma
     "jma_tsunami",
     "hko",
-    # 国际速报（与 /all 键序一致）
-    "tmd",
-    "mmd",
-    "bmkg",
-    "geonet",
+    "kma",
+    # 国际速报（与公开 /all 键序一致）
     "usgs",
     "emsc",
     "gfz",
-    "bcsf",
-    "ingv",
-    "usp",
-    "afad",
-    "ipma",
-    "noa",
-    "ipgp",
-    "infp",
-    "isc",
-    "knmi",
-    "ncedc",
-    "lmu",
-    "kma",
-    "koeri",
-    "gsras",
-    "csn",
-    "phivolcs",
-    "ga",
-    "igepn",
-    "peru",
-    "jma_volcano",
-    "usgs_volcano",
-    "usgs_tsunami",
 ]
 
-# 不在 /all、但客户端会播的源：插在语义相邻位置，或队尾
+# 不在公开 /all、但 Whews/辅助通道仍会播的源：插在语义相邻位置，或队尾
 _ALL_STREAM_EXTRAS: List[str] = [
-    "海啸信息", "ntwc", "ptwc", "incois", "eqsc_jma_tsunami",
+    "海啸信息", "ntwc", "ptwc", "incois", "cwa_tsunami", "usgs_tsunami",
+    "eqsc_jma_tsunami",
     "cenc-ir", "wolfx_cenc", "eqsc_cenc", "eqsc_cenc_ir",
     "guangxi", "fujian", "sichuan", "shaanxi", "hubei",
     "eqsc_cwa", "eqsc_cwa_eew", "eqsc_cea", "eqsc_cea_pr",
     "p2pquake", "wolfx_jma_eqlist", "eqsc_jma_report", "p2pquake_tsunami",
     "wolfx_jma_tsunami", "wolfx_jma_special_eq",
-    "eqsc_volcano",
+    "eqsc_volcano", "jma_volcano", "usgs_volcano",
     "eqsc_hko", "eqsc_usgs", "eqsc_emsc",
+    "tmd", "mmd", "bmkg", "geonet", "bcsf", "ingv", "usp", "afad", "ga",
+    "ipma", "noa", "ipgp", "infp", "isc", "knmi", "ncedc", "lmu",
+    "koeri", "gsras", "csn", "phivolcs", "igepn", "peru",
     "cmt_usgs", "cmt_emsc", "cmt_cenc", "cmt_ingv",
     # 台风：不在 /all，放最后
     "jian_typhoon", "eqsc_typhoon",

@@ -29,6 +29,9 @@ def hot_reload_data_sources(win) -> None:
             (getattr(win.config.ws_config, "jian_login_token", "") or "").strip(),
             (getattr(win.config.ws_config, "jian_refresh_token", "") or "").strip(),
             float(getattr(win.config.ws_config, "jian_refresh_expire_at", 0) or 0),
+            (getattr(win.config.ws_config, "eqsc_login_token", "") or "").strip(),
+            (getattr(win.config.ws_config, "eqsc_refresh_token", "") or "").strip(),
+            float(getattr(win.config.ws_config, "eqsc_refresh_expire_at", 0) or 0),
             # 主/备切换必须触发热重载，否则状态页会残留双卡片
             (getattr(win.config.ws_config, "jian_endpoint_mode", "") or "").strip().lower(),
             tuple(sorted((win.config.http_poll_intervals or {}).items())),

@@ -7,6 +7,7 @@ from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QCheckBox, QRadioButton, QButtonGroup, QGroupBox, QLineEdit, QSpinBox,
     QDoubleSpinBox, QPlainTextEdit, QShortcut, QSizePolicy, QStyle, QColorDialog,
+    QDialog,
 )
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QKeySequence

@@ -6,7 +6,7 @@ from __future__ import annotations
 from PyQt5.QtWidgets import (
     QDialog, QLabel, QScrollArea, QPushButton, QFrame, QVBoxLayout, QHBoxLayout, QWidget,
 )
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 
 from config import APP_VERSION, CHANGELOG_TEXT, APP_DECLARATION_TEXT
 from utils.logger import get_logger

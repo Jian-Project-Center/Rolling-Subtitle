@@ -7,7 +7,7 @@ import math
 import threading
 from typing import Any, Optional, Tuple
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QRectF
 from PyQt5.QtGui import QPainter, QFont, QColor, QPixmap, QImage, QFontMetrics
 
 from utils.logger import get_logger
@@ -24,7 +24,7 @@ def _quantize_dim(value: int, step: int = 8):
 def _device_pixel_ratio_q(widget):
     """设备像素比 ×100（整数，便于作缓存键）。"""
     try:
-        dpr = float(widget.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else float(widget.devicePixelRatio())
+        dpr = float(widget.devicePixelRatioF()) if hasattr(widget, "devicePixelRatioF") else float(widget.devicePixelRatio())
         if dpr <= 0:
             dpr = 1.0
         return max(50, min(400, int(round(dpr * 100))))
@@ -308,13 +308,13 @@ def _paint_window_background(widget, painter: QPainter, base_bg: QColor):
             overlay.setAlphaF(ov)
             painter.fillRect(rect, overlay)
         # 预警闪烁：叠半透明色，不盖死背景图
-        if getattr(self, "_alert_flash_enabled", False) and getattr(self, "_alert_flash_on", False):
+        if getattr(widget, "_alert_flash_enabled", False) and getattr(widget, "_alert_flash_on", False):
             flash = QColor(widget._alert_flash_color)
             if flash.isValid():
                 flash.setAlpha(110)
                 painter.fillRect(rect, flash)
     else:
-        if getattr(self, "_alert_flash_enabled", False):
+        if getattr(widget, "_alert_flash_enabled", False):
             bg_color = widget._alert_flash_color if widget._alert_flash_on else base_bg
         else:
             bg_color = base_bg
@@ -430,8 +430,8 @@ def _draw_background_watermark(widget, painter: QPainter, bg_color: QColor):
 def _rebuild_watermark_deferred(widget):
     """防抖后重建斜向水印（主线程，避开 paint 热路径）。"""
     try:
-        key = getattr(self, "_watermark_pending_key", None)
-        build = getattr(self, "_watermark_pending_build", None)
+        key = getattr(widget, "_watermark_pending_key", None)
+        build = getattr(widget, "_watermark_pending_build", None)
         if not key or not build:
             return
         watermark_text, font, watermark_color, wq, hq = build

@@ -42,7 +42,7 @@ def should_process_data_source_message(win, source_name: str, parsed_data: Dict[
     sn = source_name or ""
     provider = win.config.get_active_data_provider()
 
-    # 气象预警：全局仅允许一个数据源（Jian / WeJet）
+    # 气象预警：全局仅允许一个数据源（Jian / Whews）
     weather_provider = weather_provider_for_parsed(parsed_data)
     if weather_provider:
         active_weather = active_weather_source(mc)
@@ -76,7 +76,7 @@ def should_process_data_source_message(win, source_name: str, parsed_data: Dict[
         or bool(parsed_data.get("jian_typhoon"))
     )
     if parsed_data.get("whews") and provider != DATA_PROVIDER_WHEWS:
-        logger.debug("已忽略消息：当前非 WeJet 提供者")
+        logger.debug("已忽略消息：当前非 Whews 提供者")
         return False
     if parsed_data.get("capqht") and provider != DATA_PROVIDER_CAPQHT:
         logger.debug("已忽略消息：当前非 CAPQHT 提供者")
@@ -88,7 +88,7 @@ def should_process_data_source_message(win, source_name: str, parsed_data: Dict[
             logger.debug("已忽略消息：CENC 烈度速报（Nowquake）已关闭")
             return False
 
-    # EQSC WebSocket 全局辅助源（wss://equake.top/）
+    # EQSC 主数据源（wss://equake.top/v1）
     is_eqsc = bool(parsed_data.get("eqsc")) or st.startswith("eqsc_") or sn.startswith("eqsc_")
     if is_eqsc:
         if not es.get(EQSC_WS_URL, False):
@@ -103,16 +103,16 @@ def should_process_data_source_message(win, source_name: str, parsed_data: Dict[
     if parsed_data.get("whews"):
         from config import is_whews_all_enabled
         if not is_whews_all_enabled(es):
-            logger.debug("已忽略消息：WeJet /ws/all 已关闭")
+            logger.debug("已忽略消息：Whews /ws/all 已关闭")
             return False
         if st:
             from adapters.whews_adapter import WHEWS_SOURCE_FLAG_FIELD
             flag = WHEWS_SOURCE_FLAG_FIELD.get(st)
             if flag and not getattr(mc, flag, True):
-                logger.debug(f"已忽略消息：WeJet 子源「{st}」解析已关闭（{flag}=False）")
+                logger.debug(f"已忽略消息：Whews 子源「{st}」解析已关闭（{flag}=False）")
                 return False
         if st in ("jma_eq",) and not getattr(mc, "whews_parse_jma", True):
-            logger.debug("已忽略消息：WeJet JMA 地震情报解析已关闭")
+            logger.debug("已忽略消息：Whews JMA 地震情报解析已关闭")
             return False
 
     if parsed_data.get("jian") and not is_typhoon:
@@ -131,14 +131,11 @@ def should_process_data_source_message(win, source_name: str, parsed_data: Dict[
             logger.debug(f"已忽略消息：CAPQHT 子源「{st}」未启用或解析已关闭")
             return False
 
-    # 辅助源总开关（Wolfx / EQSC / P2PQuake / PancakesAPI）
+    # 辅助源总开关（Wolfx / P2PQuake / PancakesAPI）
     from config import aux_sources_enabled
     sn_l = sn.strip().lower()
     is_aux_msg = (
-        bool(parsed_data.get("eqsc"))
-        or bool(parsed_data.get("pancakes"))
-        or st.startswith("eqsc_")
-        or sn.startswith("eqsc_")
+        bool(parsed_data.get("pancakes"))
         or st.startswith("pancakes")
         or sn.startswith("pancakes")
         or sn_l in ("pancakesapi", "pancakes")

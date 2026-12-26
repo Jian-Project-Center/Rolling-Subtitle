@@ -79,7 +79,7 @@ def _migrate_whews_host_primary_swap(cfg, saved_schema: int) -> bool:
     cfg.whews_host_schema = WHEWS_HOST_SCHEMA
     if changed:
         logger.info(
-            f"WeJet 主备已对调：默认主机 {old_h} → {new_h}；"
+            f"Whews 主备已对调：默认主机 {old_h} → {new_h}；"
             f"服务器选择={cfg.ws_config.whews_endpoint_mode}"
         )
     return True
@@ -135,12 +135,10 @@ def _ensure_eqsc_ws_defaults(cfg) -> None:
 
 
 def _sync_eqsc_ws_master(cfg) -> None:
-    """按辅助总开关同步 EQSC WSS（解析勾选只影响 scopes）。"""
-    master = bool(
-        aux_sources_enabled(cfg.enabled_sources)
-        and cfg.enabled_sources.get(EQSC_WS_URL, False)
+    """按主数据源对齐 EQSC WSS（选中 EQSC 时启用；解析勾选只影响 scopes）。"""
+    cfg.enabled_sources[EQSC_WS_URL] = (
+        cfg.get_active_data_provider() == DATA_PROVIDER_EQSC
     )
-    cfg.enabled_sources[EQSC_WS_URL] = bool(master)
 
 
 def _ensure_whews_source_defaults(cfg) -> None:
@@ -178,7 +176,7 @@ def _disable_whews_dedicated_endpoints(cfg) -> None:
             or is_whews_cea_endpoint(url)
         ):
             if cfg.enabled_sources.get(url):
-                logger.info(f"已关闭 WeJet 专用端点（改走 /ws/all）: {url}")
+                logger.info(f"已关闭 Whews 专用端点（改走 /ws/all）: {url}")
             cfg.enabled_sources[url] = False
     for url in all_whews_ws_urls():
         if (
@@ -287,19 +285,12 @@ def _migrate_jian_logical_keys_to_parse_flags(cfg) -> bool:
 def _legacy_http_to_jian_logical_map() -> Dict[str, str]:
     """旧版国际 HTTP 开关键 → Jian 逻辑键（仅迁移用）。"""
     pairs = [
-        ("bmkg", "data.bmkg.go.id"),
-        ("geonet", "api.geonet.org.nz"),
-        ("ingv", "terraquakeapi.com"),
         ("early-est", "early-est.rm.ingv.it"),
         ("usgs", "earthquake.usgs.gov"),
         ("hko", "weather.gov.hk"),
         ("gfz", "geofon.gfz.de"),
-        ("usp", "moho.iag.usp.br"),
         ("cwa", "api.core.exptech.dev"),
         ("emsc", "seismicportal.eu"),
-        ("tmd", "eq.tmd.go.th"),
-        ("bcsf", "franceseisme.fr"),
-        ("mmd", "mygempa.met.gov.my"),
         ("cenc", "dizhensubao.igexin.com"),
     ]
     out: Dict[str, str] = {}
@@ -452,6 +443,19 @@ def _remove_legacy_jian_project_settings(cfg, config_data: Dict[str, Any]) -> bo
                 "jian_parse_ssn",
                 "jian_parse_igepn",
                 "jian_parse_peru",
+                # 2026-12-25 公开面 / 真正下架后再清一轮
+                "jian_parse_cwa_tsunami",
+                "jian_parse_jma_volcano",
+                "jian_parse_usgs_tsunami",
+                "jian_parse_tmd",
+                "jian_parse_mmd",
+                "jian_parse_bmkg",
+                "jian_parse_geonet",
+                "jian_parse_bcsf",
+                "jian_parse_ingv",
+                "jian_parse_usp",
+                "jian_parse_afad",
+                "jian_parse_ga",
             )
             for key in deprecated_msg_keys:
                 if key in msg_cfg:
@@ -466,6 +470,28 @@ def _remove_legacy_jian_project_settings(cfg, config_data: Dict[str, Any]) -> bo
                     if v:
                         enabled[JIAN_MASTER_KEY] = True
                     del enabled[k]
+                    changed = True
+            # 4) 清理已下架 Jian 子源逻辑键（jian://tmd 等）
+            deprecated_jian_shorts = (
+                "cwa-tsunami",
+                "jma-volcano",
+                "usgs-tsunami",
+                "tmd",
+                "mmd",
+                "bmkg",
+                "geonet",
+                "bcsf",
+                "ingv",
+                "usp",
+                "afad",
+                "ga",
+                "usgs-volcano",
+                "neo",
+            )
+            for short in deprecated_jian_shorts:
+                key = jian_logical_key(short)
+                if key in enabled:
+                    del enabled[key]
                     changed = True
     except Exception as e:
         logger.debug(f"清理遗留 Jian Project 配置失败(可忽略): {e}")

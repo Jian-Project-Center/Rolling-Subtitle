@@ -25,7 +25,6 @@ from config import (
     WOLFX_CENC_EQLIST_URL,
     WOLFX_JMA_EQLIST_URL,
     PANCAKES_WS_ALL_URL,
-    EQSC_WS_URL,
 )
 from utils.logger import get_logger
 from PyQt5.QtCore import Qt
@@ -38,7 +37,10 @@ def apply_data_source_settings_to_config(win) -> None:
     """将数据源页控件写入内存 Config（不写盘、不重启）。"""
     win._apply_main_provider_connection_flags()
     if hasattr(win, "eqsc_login_token_entry"):
-        win.config.ws_config.eqsc_login_token = win.eqsc_login_token_entry.text().strip()
+        # 输入框仅承载待换票的临时密钥；已保存的 RefreshToken 不在此覆盖清除
+        typed = win.eqsc_login_token_entry.text().strip()
+        saved_rt = (getattr(win.config.ws_config, "eqsc_refresh_token", "") or "").strip()
+        win.config.ws_config.eqsc_login_token = "" if saved_rt and not typed else typed
     if hasattr(win, "jian_login_token_entry"):
         typed = win.jian_login_token_entry.text().strip()
         # 输入框仅承载待换票的 lk_；已保存的 rt_ 不在此覆盖清除
@@ -167,7 +169,15 @@ def apply_data_source_settings_to_config(win) -> None:
             win.pancakes_gq_min_magnitude_spin.value()
         )
     provider = win._current_data_provider_from_ui()
-    sync_weather_source_to_provider(win.config.message_config, provider)
+    sync_weather_source_to_provider(
+        win.config.message_config,
+        provider,
+        weather_wanted=getattr(win, "_weather_wanted", None),
+    )
+    # 写回意向，供下次打开设置 / 热保存后仍能跟随主源
+    win._weather_wanted = bool(
+        getattr(win.config.message_config, "_weather_wanted", False)
+    )
     enforce_weather_source_mutex(
         win.config.message_config,
         prefer=provider,
@@ -367,7 +377,9 @@ def sync_data_source_connection_switches_to_config(win):
         return
     win._apply_main_provider_connection_flags()
     if hasattr(win, "eqsc_login_token_entry"):
-        win.config.ws_config.eqsc_login_token = win.eqsc_login_token_entry.text().strip()
+        typed = win.eqsc_login_token_entry.text().strip()
+        saved_rt = (getattr(win.config.ws_config, "eqsc_refresh_token", "") or "").strip()
+        win.config.ws_config.eqsc_login_token = "" if saved_rt and not typed else typed
     if hasattr(win, "jian_login_token_entry"):
         typed = win.jian_login_token_entry.text().strip()
         win.config.ws_config.jian_login_token = typed if typed.startswith("lk_") else ""
@@ -427,7 +439,6 @@ def sync_data_source_connection_switches_to_config(win):
             aux_on and win.pancakes_connect_cb.isChecked()
         )
     if not aux_on:
-        win.config.enabled_sources[EQSC_WS_URL] = False
         win.config.enabled_sources[WOLFX_MASTER_KEY] = False
         win.config.enabled_sources[WOLFX_ALL_EEW_URL] = False
         win.config.enabled_sources[WOLFX_CWA_EEW_URL] = False
@@ -435,7 +446,7 @@ def sync_data_source_connection_switches_to_config(win):
         win.config.enabled_sources[WOLFX_JMA_EQLIST_URL] = False
         win.config.enabled_sources[P2PQUAKE_WSS_URL] = False
         win.config.enabled_sources[PANCAKES_WS_ALL_URL] = False
-    # EQSC：解析勾选写入 message_config；WSS 总开关由 source_vars 同步，HTTP 轮询强制关闭
+    # EQSC：解析勾选写入 message_config；WSS 总开关由主源单选对齐
     for attr, cfg_name in (
         ("eqsc_parse_jma_eew_cb", "eqsc_parse_jma_eew"),
         ("eqsc_parse_cea_cb", "eqsc_parse_cea"),
@@ -461,13 +472,20 @@ def sync_data_source_connection_switches_to_config(win):
             win.pancakes_gq_min_magnitude_spin.value()
         )
     provider = win._current_data_provider_from_ui()
-    sync_weather_source_to_provider(win.config.message_config, provider)
+    sync_weather_source_to_provider(
+        win.config.message_config,
+        provider,
+        weather_wanted=getattr(win, "_weather_wanted", None),
+    )
+    win._weather_wanted = bool(
+        getattr(win.config.message_config, "_weather_wanted", False)
+    )
     enforce_weather_source_mutex(
         win.config.message_config,
         prefer=provider,
     )
     enforce_jma_report_mutex(win.config.message_config, prefer="main")
-    # EQSC 总开关来自 source_vars（EQSC_WS_URL）；辅源关闭时上面已强制 False
+    # EQSC 总开关按主数据源对齐（选中 EQSC 时启用）
     if hasattr(win.config, "_sync_eqsc_ws_master"):
         win.config._sync_eqsc_ws_master()
     if hasattr(win.config, "_ensure_whews_source_defaults"):

@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import ssl
 import time
+from queue import Queue
 from typing import Any, Dict, Optional, List
 
 import websockets
@@ -31,19 +34,46 @@ from config import (
     normalize_jian_endpoint_mode,
     WOLFX_ALL_EEW_URL,
     WOLFX_CWA_EEW_URL,
+    WOLFX_CENC_EQLIST_URL,
+    WOLFX_JMA_EQLIST_URL,
+    P2PQUAKE_WSS_URL,
+    NOWQUAKE_CENCINT_WSS_URL,
     EQSC_WS_URL,
     is_capqht_url,
     is_capqht_all_url,
+    is_custom_data_source_url,
 )
 from utils.logger import get_logger
 from data_sources.ws_auth_jian import prepare_jian_connect_url
 from data_sources.ws_constants import (
     HEARTBEAT_TIMEOUT_SECONDS,
+    WOLFX_CWA_EEW_QUERY_COMMANDS,
     WOLFX_CWA_WAIT_ALL_EEW_BOOTSTRAP_SEC,
     RELOAD_STOP_TIMEOUT_SEC,
 )
+from data_sources.ws_helpers import (
+    _invalid_status_http_code,
+    _reconnect_wait_seconds,
+)
 
 logger = get_logger()
+
+
+def _ws_ssl_context(*, insecure: bool = False) -> ssl.SSLContext:
+    """构建 WSS SSL 上下文；优先加载 certifi CA（缓解 Windows 缺系统根证书）。"""
+    ctx = ssl.create_default_context()
+    if insecure:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    try:
+        import certifi
+
+        ctx.load_verify_locations(certifi.where())
+    except Exception:
+        pass
+    return ctx
+
 
 async def connect_to_source(mgr, url: str, source_name: str):
     """
@@ -90,18 +120,64 @@ async def connect_to_source(mgr, url: str, source_name: str):
             mgr.connection_states[url] = "connecting"
 
             connect_url = url
-            # WeJet 已公开接入，无需令牌
+            # Whews 已公开接入，无需令牌
             if mgr._is_eqsc_url(url):
-                login = (getattr(Config().ws_config, "eqsc_login_token", "") or "").strip()
-                if not login:
+                from data_sources.ws_bootstrap import (
+                    eqsc_cred_fingerprint,
+                    clear_eqsc_auth_block,
+                )
+
+                ws_cfg = Config().ws_config
+                login = (getattr(ws_cfg, "eqsc_login_token", "") or "").strip()
+                refresh = (getattr(ws_cfg, "eqsc_refresh_token", "") or "").strip()
+                if not login and not refresh:
                     logger.error(
-                        f"[{source_name}] 未配置 EQSC 登录密钥，暂停连接"
-                        "（请在设置中填写 equake.top/auth 申请的密钥）"
+                        f"[{source_name}] 未配置 EQSC 凭证，暂停连接"
+                        "（请在设置中用 equake.top/auth 临时密钥点「连接」换取长期 Token）"
                     )
-                    mgr._eqsc_auth_status[url] = ("failed", "未填写登录密钥")
+                    mgr._eqsc_auth_status[url] = ("failed", "未填写登录密钥或长期 Token")
                     mgr.connection_states[url] = "unconnected"
                     await asyncio.sleep(30)
                     continue
+                # 鉴权失败冷却：凭证未变更时拉长间隔，避免 1008 后每 2s 狂连
+                block = (getattr(mgr, "_eqsc_auth_block", None) or {}).get(url)
+                if block:
+                    fp_now = eqsc_cred_fingerprint(ws_cfg)
+                    if fp_now != block.get("fp"):
+                        clear_eqsc_auth_block(mgr, url)
+                        logger.info(
+                            f"[{source_name}] 检测到 EQSC 凭证已更新，清除鉴权冷却并重连"
+                        )
+                    else:
+                        until = float(block.get("until") or 0)
+                        remaining = until - time.time()
+                        if remaining > 0:
+                            hint = (block.get("msg") or "").strip()
+                            logger.warning(
+                                f"[{source_name}] EQSC 鉴权失败冷却中，约 {int(remaining)}s 后再连"
+                                f"（更新凭证后立即重试）"
+                                + (f"：{hint}" if hint else "")
+                            )
+                            while remaining > 0 and mgr._running and mgr.enabled_sources.get(url, True):
+                                if eqsc_cred_fingerprint() != block.get("fp"):
+                                    clear_eqsc_auth_block(mgr, url)
+                                    logger.info(
+                                        f"[{source_name}] 冷却期间检测到 EQSC 凭证更新，立即重连"
+                                    )
+                                    break
+                                step = min(2.0, remaining)
+                                await asyncio.sleep(step)
+                                remaining = until - time.time()
+                            else:
+                                if not mgr._running or not mgr.enabled_sources.get(url, True):
+                                    continue
+                            # 冷却未结束且凭证未变：回到循环顶部再判断
+                            block2 = (getattr(mgr, "_eqsc_auth_block", None) or {}).get(url)
+                            if block2 and time.time() < float(block2.get("until") or 0):
+                                if eqsc_cred_fingerprint() == block2.get("fp"):
+                                    continue
+                        else:
+                            clear_eqsc_auth_block(mgr, url)
 
             if is_jian_project_url(url or ""):
                 prep = await prepare_jian_connect_url(url, source_name)
@@ -120,6 +196,10 @@ async def connect_to_source(mgr, url: str, source_name: str):
                 active_wh = whews_active_host(wh_mode)
                 connect_url = rewrite_whews_api_url(url, active_wh)
 
+            # EQSC（equake.top）在部分 Windows/Python 环境缺中间证书，与 CAPQHT HTTP 一致跳过校验
+            ssl_ctx = None
+            if str(connect_url).lower().startswith("wss://"):
+                ssl_ctx = _ws_ssl_context(insecure=mgr._is_eqsc_url(url))
             async with websockets.connect(
                 connect_url,
                 ping_interval=mgr.ping_interval,
@@ -127,6 +207,7 @@ async def connect_to_source(mgr, url: str, source_name: str):
                 close_timeout=mgr.close_timeout,
                 open_timeout=mgr.open_timeout,
                 user_agent_header=USER_AGENT,
+                ssl=ssl_ctx,
             ) as websocket:
                 if is_jian_project_url(url or ""):
                     note_jian_connect_result(
@@ -239,7 +320,11 @@ async def connect_to_source(mgr, url: str, source_name: str):
                     # 接收消息（使用超时，以便定期检查发送队列）
                     try:
                         message = await asyncio.wait_for(websocket.recv(), timeout=0.5)
-                        logger.debug(f"[{source_name}] 收到消息，长度: {len(message) if isinstance(message, str) else len(str(message))}")
+                        if isinstance(message, (bytes, bytearray, memoryview)):
+                            msg_len = len(message)
+                        else:
+                            msg_len = len(message) if isinstance(message, str) else -1
+                        logger.debug(f"[{source_name}] 收到消息，长度: {msg_len}")
                         await mgr._process_message(
                             message, adapter, source_name, url, websocket=websocket
                         )
@@ -556,7 +641,41 @@ async def reload_connections_unlocked(mgr) -> None:
             # 旧会话无 connect_host，切到备站时也重启一次
             force_restart.add(url)
 
-    # 停止不再需要的连接（含 Jian 强制重连）
+    # EQSC 凭证变更 / 鉴权失败后换票：强制重连以重新 authenticate
+    from data_sources.ws_bootstrap import (
+        eqsc_cred_fingerprint,
+        clear_eqsc_auth_block,
+    )
+
+    eqsc_fp = eqsc_cred_fingerprint(config.ws_config)
+    prev_eqsc_fp = getattr(mgr, "_eqsc_cred_fingerprint", None)
+    need_eqsc_restart = False
+    if prev_eqsc_fp is not None and prev_eqsc_fp != eqsc_fp:
+        need_eqsc_restart = True
+    elif prev_eqsc_fp is None:
+        # 首次热重载：若已有鉴权失败/冷却，用最新凭证立刻重连
+        blocks = getattr(mgr, "_eqsc_auth_block", None) or {}
+        for url in list(mgr._connection_tasks.keys()):
+            if not mgr._is_eqsc_url(url):
+                continue
+            if url in blocks:
+                need_eqsc_restart = True
+                break
+            st = (mgr._eqsc_auth_status.get(url) or ("none", ""))[0]
+            if st == "failed":
+                need_eqsc_restart = True
+                break
+    if need_eqsc_restart:
+        for url in list(mgr._connection_tasks.keys()):
+            if url in desired_set and mgr._is_eqsc_url(url):
+                force_restart.add(url)
+                clear_eqsc_auth_block(mgr, url)
+                logger.info(
+                    f"EQSC 凭证/鉴权状态变更，将强制重连: {config.get_source_name(url)}"
+                )
+    mgr._eqsc_cred_fingerprint = eqsc_fp
+
+    # 停止不再需要的连接（含 Jian / EQSC 强制重连）
     for url in list(mgr._connection_tasks.keys()):
         if url in desired_set and url not in force_restart:
             continue
@@ -579,9 +698,14 @@ async def reload_connections_unlocked(mgr) -> None:
         mgr._connection_tasks.pop(url, None)
         mgr._cleanup_connection(url, source_name)
         if url in force_restart:
-            logger.info(
-                f"已按 Jian 服务器选择重启 WebSocket: {source_name} → {jian_host}"
-            )
+            if is_jian_project_url(url or ""):
+                logger.info(
+                    f"已按 Jian 服务器选择重启 WebSocket: {source_name} → {jian_host}"
+                )
+            elif mgr._is_eqsc_url(url):
+                logger.info(f"已按 EQSC 凭证变更重启 WebSocket: {source_name}")
+            else:
+                logger.info(f"已强制重启 WebSocket: {source_name} ({url})")
         else:
             logger.info(f"已热停止 WebSocket: {source_name} ({url})")
 
@@ -648,7 +772,7 @@ async def reload_connections_unlocked(mgr) -> None:
 
 
 async def check_heartbeat_timeout(mgr, websocket: Any, url: str, source_name: str):
-    """心跳超时检测与自动 ping（Fan/Wolfx/WeJet；EQSC 仅监控，靠服务端心跳回显）"""
+    """心跳超时检测与自动 ping（Fan/Wolfx/Whews；EQSC 仅监控，靠服务端心跳回显）"""
     entry = mgr._ensure_health_entry(url, source_name)
     timeout_seconds = int(entry.get("timeout_seconds", 0) or 0)
     if timeout_seconds <= 0:

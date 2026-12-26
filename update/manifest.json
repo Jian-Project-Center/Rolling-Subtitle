@@ -1,25 +1,20 @@
 {
-  "latest_version": "2.11.0",
+  "latest_version": "2.11.1",
   "notes": [
-    "v2.11.0：",
-    "1、新增 CAPQHT API",
-    "2、WeJet 取消鉴权并支持主/备切换",
-    "3、Wolfx 新增海啸与南海海槽情报",
-    "4、EQSC 适配 /v1 与 authenticate",
-    "5、Jian Project删除已下架数据源",
-    "6、配置迁移与清理",
-    "7、NowQuake 烈度速报更新",
-    "8、去掉速报最低震级与关注区域过滤",
-    "9、修复一直停在加载提示"
+    "v2.11.1：",
+    "1、Jian Project 再次适配公开 API 下架",
+    "2、移除 CWA 海啸 / JMA 火山 / USGS 海啸等灾害子源",
+    "3、移除 TMD/MMD/BMKG/GeoNet/BCSF/INGV/USP/AFAD/GA 等国际速报子源",
+    "4、配置迁移清理与优先级对齐现行公开 /all"
   ],
   "installer": {
-    "url": "https://gitee.com/jian0786/Rolling-Subtitle/releases/download/v2.11.0/Setup_Rolling_Subtitle.exe",
-    "sha256": "6d67a88ba721609103fefd7f88e3221cfd3d21ea9c83c8cc183ef54f48cd3a15",
+    "url": "https://gitee.com/jian0786/Rolling-Subtitle/releases/download/v2.11.1/Setup_Rolling_Subtitle.exe",
+    "sha256": "",
     "user_interface": "progress"
   },
   "zip": {
-    "url": "https://gitee.com/jian0786/Rolling-Subtitle/releases/download/v2.11.0/Rolling_Subtitle_Portable_v2.11.0.zip",
-    "sha256": "c1a04cce8bba86c5deb34e237417b1415a6456ff3c2cfe51b52a804b43678a8d"
+    "url": "https://gitee.com/jian0786/Rolling-Subtitle/releases/download/v2.11.1/Rolling_Subtitle_Portable_v2.11.1.zip",
+    "sha256": ""
   },
   "min_supported_version": "2.0.0",
   "channel": "stable",

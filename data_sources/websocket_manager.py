@@ -120,7 +120,16 @@ class WebSocketManager:
         self._connect_error_log: Dict[str, tuple] = {}  # 连接错误降噪记录
         # EQSC 鉴权结果：url -> ("none"|"pending"|"ok"|"failed", message)
         self._eqsc_auth_status: Dict[str, Tuple[str, str]] = {}
-        # WeJet CEA App 鉴权：url -> 状态；accessToken；续票任务
+        # EQSC 鉴权失败冷却：url -> {"until": ts, "fp": cred_fingerprint, "msg": str}
+        self._eqsc_auth_block: Dict[str, Dict[str, Any]] = {}
+        # 上次热重载所见的 EQSC 凭证指纹（变更时强制重连）
+        self._eqsc_cred_fingerprint: Optional[Tuple[str, str, float]] = None
+        # 最近一次 authenticate 使用的 scopes；鉴权成功后 request_data 补拉
+        self._eqsc_auth_scopes: Dict[str, List[str]] = {}
+        self._eqsc_bootstrap_tasks: Dict[str, asyncio.Task] = {}
+        self._eqsc_last_request_type: str = ""
+        self._eqsc_unsupported_types: set = set()
+        # Whews CEA App 鉴权：url -> 状态；accessToken；续票任务
         self._whews_cea_auth_status: Dict[str, Tuple[str, str]] = {}
         self._whews_cea_access_token: Dict[str, str] = {}
         self._whews_cea_refresh_tasks: Dict[str, asyncio.Task] = {}
@@ -254,16 +263,12 @@ class WebSocketManager:
             logger.debug(f"[{source_name}] 检查发送队列失败: {e}")
 
     @staticmethod
-    def _sanitize_json_text(message: str) -> str:
-        """清理非法控制字符与 WeJet 偶发的整数前导零（如 updates:016）。"""
-        cleaned = re.sub(r"[\x00-\x1F]+", "", message if isinstance(message, str) else str(message))
-        # JSON 禁止 016 这类八进制写法；上游火山等帧偶发，导致整段首连数组失败
-        cleaned = re.sub(r'("(?:updates|Updates)"\s*:\s*)0+(\d+)\b', r"\1\2", cleaned)
-        return cleaned
-
-    @staticmethod
-    def _wolfx_normalize_recv_text(message: Any) -> str:
-        """将 Wolfx 收到的 WebSocket 帧统一转为 UTF-8 字符串。"""
+    def _normalize_recv_text(message: Any) -> str:
+        """将 WebSocket 帧统一转为 UTF-8 字符串（禁止 str(bytes) 产生 b'...'）。"""
+        if isinstance(message, memoryview):
+            message = message.tobytes()
+        if isinstance(message, bytearray):
+            message = bytes(message)
         if isinstance(message, bytes):
             try:
                 return message.decode("utf-8")
@@ -272,6 +277,20 @@ class WebSocketManager:
         if isinstance(message, str):
             return message
         return str(message)
+
+    @staticmethod
+    def _sanitize_json_text(message: Any) -> str:
+        """清理非法控制字符与 Whews 偶发的整数前导零（如 updates:016）。"""
+        text = WebSocketManager._normalize_recv_text(message)
+        cleaned = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]+", "", text)
+        # JSON 禁止 016 这类八进制写法；上游火山等帧偶发，导致整段首连数组失败
+        cleaned = re.sub(r'("(?:updates|Updates)"\s*:\s*)0+(\d+)\b', r"\1\2", cleaned)
+        return cleaned
+
+    @staticmethod
+    def _wolfx_normalize_recv_text(message: Any) -> str:
+        """兼容旧名：统一转为 UTF-8 字符串。"""
+        return WebSocketManager._normalize_recv_text(message)
 
     def _wolfx_message_is_query_response_frame(self, message: str, adapter: Any) -> bool:
         """实现见 data_sources.ws_dispatch。"""
@@ -373,7 +392,19 @@ class WebSocketManager:
             del self.connections[url]
             logger.debug(f"[{source_name}] 已从connections字典移除，当前连接数: {len(self.connections)}")
         if self._is_eqsc_url(url):
-            self._eqsc_auth_status[url] = ("none", "连接已断开")
+            boot = getattr(self, "_eqsc_bootstrap_tasks", None) or {}
+            boot_task = boot.pop(url, None)
+            if boot_task is not None and not boot_task.done():
+                boot_task.cancel()
+            block = (getattr(self, "_eqsc_auth_block", None) or {}).get(url)
+            if block:
+                # 保留失败原因，避免被「连接已断开」盖掉后设置页看不到
+                self._eqsc_auth_status[url] = (
+                    "failed",
+                    (block.get("msg") or "").strip() or "鉴权失败",
+                )
+            else:
+                self._eqsc_auth_status[url] = ("none", "连接已断开")
         self._cancel_whews_cea_refresh(url)
         self._whews_cea_awaiting_auth.pop(url, None)
         self._whews_cea_access_token.pop(url, None)
@@ -567,7 +598,7 @@ class WebSocketManager:
         return await _impl(self, url, source_name, data)
     def get_whews_cea_auth_status(self) -> Tuple[str, str]:
         """
-        返回 WeJet CEA App 鉴权状态（优先已连接的 CEA 端点）。
+        返回 Whews CEA App 鉴权状态（优先已连接的 CEA 端点）。
 
         Returns:
             (state, message)：state 为 none/pending/ok/failed

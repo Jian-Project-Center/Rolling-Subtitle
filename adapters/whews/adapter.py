@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""WeJet 数据源适配器主体。"""
+"""Whews 数据源适配器主体。"""
 from __future__ import annotations
 
 import json
@@ -29,7 +29,7 @@ from adapters.whews.tsunami import WhewsTsunamiMixin
 from utils import timezone_utils
 
 class WhewsAdapter(WhewsTsunamiMixin, BaseAdapter):
-    """WeJet WebSocket 适配器（独立解析）。"""
+    """Whews WebSocket 适配器（独立解析）。"""
 
     def __init__(self, source_name: str, source_url: str):
         super().__init__(source_name, source_url)

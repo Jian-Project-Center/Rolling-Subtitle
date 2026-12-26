@@ -21,21 +21,17 @@ logger = get_logger()
 
 # 列表命令响应 type → API 短名（复合名无法靠 strip list 还原）
 _LIST_RESPONSE_TO_SHORT: Dict[str, str] = {
-    "jmavolcanolist_response": "jma-volcano",
-    "usgsvolcanolist_response": "usgs-volcano",
     "weatherlist_response": "weather",
 }
 
 JIAN_WARNING_INTERNAL = frozenset(
     {"cea", "cea-pr", "cwa-eew", "jma", "sa", "kma-eew", "early_est"}
 )
-JIAN_TSUNAMI_INTERNAL = frozenset(
-    {"tsunami", "cwa_tsunami", "jma_tsunami", "usgs_tsunami"}
-)
-JIAN_VOLCANO_INTERNAL = frozenset({"jma_volcano", "usgs_volcano"})
+JIAN_TSUNAMI_INTERNAL = frozenset({"tsunami", "jma_tsunami"})
+JIAN_VOLCANO_INTERNAL = frozenset()
 JIAN_SKIP_INTERNAL = frozenset()
 JIAN_UTC9_SOURCES = frozenset(
-    {"jma", "jma_eq", "jma_tsunami", "jma_volcano"}
+    {"jma", "jma_eq", "jma_tsunami"}
 )  # JMA 系列：ISO/发表时刻常为 JST
 
 _SOURCE_KEY_RE = re.compile(r"^source[：:]\s*(.+)$", re.IGNORECASE)

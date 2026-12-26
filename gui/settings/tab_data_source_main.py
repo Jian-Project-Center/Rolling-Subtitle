@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""数据源设置页主源面板（WeJet / Jian / CAPQHT）。"""
+"""数据源设置页主源面板（Whews / Jian / CAPQHT / EQSC）。"""
 from __future__ import annotations
 
 from PyQt5.QtWidgets import (
@@ -44,7 +44,6 @@ from config import (
     WOLFX_CENC_EQLIST_URL,
     WOLFX_JMA_EQLIST_URL,
     NOWQUAKE_CENCINT_WSS_URL,
-    EQSC_WS_URL,
     PANCAKES_WS_ALL_URL,
     pancakes_master_enabled,
     sync_weather_source_to_provider,
@@ -57,7 +56,7 @@ def _ui():
 
 
 def build_main_panels(win, scroll_layout) -> None:
-    """WeJet / Jian / CAPQHT 主源面板。"""
+    """Whews / Jian / CAPQHT / EQSC 主源面板。"""
     w = _ui()
     _FittingScrollArea = w._FittingScrollArea
     _prepare_scroll_body = w._prepare_scroll_body
@@ -82,7 +81,7 @@ def build_main_panels(win, scroll_layout) -> None:
     STYLE_AUDIO_COMPACT_BTN = w.STYLE_AUDIO_COMPACT_BTN
     from gui.qt_light_theme import apply_light_palette
     jian_sources = list(JIAN_SUB_SOURCE_SPECS)
-    # ---------- WeJet 面板 ----------
+    # ---------- Whews 面板 ----------
     win.ds_panel_whews = QWidget()
     apply_light_palette(win.ds_panel_whews, COLOR_PAGE_BG, COLOR_TEXT)
     win.ds_panel_whews.setAttribute(Qt.WA_StyledBackground, True)
@@ -91,7 +90,7 @@ def build_main_panels(win, scroll_layout) -> None:
     wh_panel_layout.setContentsMargins(0, 0, 0, 0)
     wh_panel_layout.setSpacing(SPACING_BLOCK)
 
-    group_whews = QGroupBox("WeJet")
+    group_whews = QGroupBox("Whews")
     _prep_groupbox(group_whews)
     wh_layout = QVBoxLayout(group_whews)
     wh_layout.setContentsMargins(*GROUP_MARGINS)
@@ -138,7 +137,7 @@ def build_main_panels(win, scroll_layout) -> None:
     win.whews_cea_auth_status_label.setVisible(False)
 
     def _wh_cb(cfg_name: str, text: str, default: bool = True) -> QCheckBox:
-        """创建 WeJet 子源复选框行。"""
+        """创建 Whews 子源复选框行。"""
         cb = QCheckBox(text)
         cb.setChecked(getattr(win.config.message_config, cfg_name, default))
         _set_widget_style(cb, STYLE_CHECKBOX_SOURCE)
@@ -390,6 +389,116 @@ def build_main_panels(win, scroll_layout) -> None:
         setattr(win, f"{flag}_cb", _capqht_cb(flag, label))
     cq_panel_layout.addWidget(group_capqht)
     scroll_layout.addWidget(win.ds_panel_capqht)
+    win._yield_to_main_loop()
+
+    # ---------- EQSC 面板 ----------
+    win.ds_panel_eqsc = QWidget()
+    apply_light_palette(win.ds_panel_eqsc, COLOR_PAGE_BG, COLOR_TEXT)
+    win.ds_panel_eqsc.setAttribute(Qt.WA_StyledBackground, True)
+    _set_widget_style(win.ds_panel_eqsc, f"background-color: {COLOR_PAGE_BG};")
+    eq_panel_layout = QVBoxLayout(win.ds_panel_eqsc)
+    eq_panel_layout.setContentsMargins(0, 0, 0, 0)
+    eq_panel_layout.setSpacing(SPACING_BLOCK)
+
+    group_eqsc = QGroupBox("EQSC")
+    _prep_groupbox(group_eqsc)
+    ge_layout = QVBoxLayout(group_eqsc)
+    ge_layout.setContentsMargins(*GROUP_MARGINS)
+    ge_layout.setSpacing(GROUP_SPACING)
+    eqsc_hint = QLabel(
+        '临时密钥请在 '
+        '<a href="https://equake.top/auth" style="color: #3B82F6;">equake.top/auth</a>'
+        ' 申请（约 5 分钟、仅一次有效），粘贴下方并点「连接」换取长期 Token；'
+        '保存后连接，下方勾选各情报源。'
+    )
+    eqsc_hint.setOpenExternalLinks(True)
+    _set_widget_style(eqsc_hint, STYLE_HINT)
+    eqsc_hint.setWordWrap(True)
+    ge_layout.addWidget(eqsc_hint)
+
+    eqsc_token_label = QLabel("临时密钥：")
+    _set_widget_style(eqsc_token_label, STYLE_LABEL)
+    ge_layout.addWidget(eqsc_token_label)
+    eqsc_token_row = QHBoxLayout()
+    eqsc_token_row.setSpacing(8)
+    win.eqsc_login_token_entry = QLineEdit()
+    win.eqsc_login_token_entry.setPlaceholderText("粘贴邮件中的临时密钥后点连接")
+    win.eqsc_login_token_entry.setEchoMode(QLineEdit.Password)
+    # 已保存长期 Token 时输入框留空，避免误把用过的临时密钥再提交
+    _eqsc_rt = (getattr(win.config.ws_config, "eqsc_refresh_token", "") or "").strip()
+    _eqsc_lk = (getattr(win.config.ws_config, "eqsc_login_token", "") or "").strip()
+    win.eqsc_login_token_entry.setText("" if _eqsc_rt else _eqsc_lk)
+    _set_widget_style(win.eqsc_login_token_entry, STYLE_LINEEDIT)
+    win.eqsc_login_token_entry.setToolTip(
+        "粘贴 equake.top/auth 邮件临时密钥，点「连接」后软件会换取并保存长期 Token（约 180 天）。"
+    )
+    win.eqsc_login_token_entry.textChanged.connect(
+        lambda _text: win._refresh_eqsc_auth_status_label(force=True)
+    )
+    eqsc_token_row.addWidget(win.eqsc_login_token_entry, 1)
+    win.eqsc_auth_btn = QPushButton("连接")
+    _set_widget_style(win.eqsc_auth_btn, STYLE_SECONDARY_BTN)
+    win.eqsc_auth_btn.setToolTip("用临时密钥换取长期 Token；已保存时可点此验证")
+    win.eqsc_auth_btn.clicked.connect(win._on_eqsc_auth_test_clicked)
+    eqsc_token_row.addWidget(win.eqsc_auth_btn)
+    win.eqsc_clear_token_btn = QPushButton("清除")
+    _set_widget_style(win.eqsc_clear_token_btn, STYLE_SECONDARY_BTN)
+    win.eqsc_clear_token_btn.setToolTip("清除本地长期 Token，需重新用临时密钥换票")
+    win.eqsc_clear_token_btn.clicked.connect(win._on_eqsc_clear_tokens_clicked)
+    eqsc_token_row.addWidget(win.eqsc_clear_token_btn)
+    ge_layout.addLayout(eqsc_token_row)
+    win.eqsc_auth_status_label = QLabel("请输入临时密钥")
+    _set_widget_style(win.eqsc_auth_status_label, STYLE_HINT)
+    win.eqsc_auth_status_label.setWordWrap(True)
+    ge_layout.addWidget(win.eqsc_auth_status_label)
+    win._refresh_eqsc_auth_status_label(force=True)
+
+    eqsc_status_col_w = 88
+
+    def _eqsc_parse_row(parse_key: str, title: str, default: bool = True) -> QCheckBox:
+        """创建 EQSC 解析范围复选框行。"""
+        cb = QCheckBox(title)
+        cb.setChecked(getattr(win.config.message_config, parse_key, default))
+        _set_widget_style(cb, STYLE_CHECKBOX_SOURCE)
+        st = QLabel("未解析")
+        st.setMinimumWidth(eqsc_status_col_w)
+        st.setFixedWidth(eqsc_status_col_w)
+        _set_widget_style(st, STYLE_STATUS_NEUTRAL)
+        st.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        st.setToolTip(
+            "解析状态：本会话已解析到该源数据（含 initial；过期未上屏也算） / 尚未解析"
+        )
+        win.source_parse_labels[parse_key] = st
+        win.source_status_texts[parse_key] = (
+            "已解析",
+            "未解析",
+            "解析状态：本会话已解析到该源数据（含 initial；过期未上屏也算） / 尚未解析",
+        )
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(cb)
+        row.addStretch()
+        row.addWidget(st)
+        ge_layout.addLayout(row)
+        cb.stateChanged.connect(win._update_parse_status_labels)
+        return cb
+
+    win.eqsc_parse_jma_eew_cb = _eqsc_parse_row("eqsc_parse_jma_eew", "JMA 紧急地震速报")
+    win.eqsc_parse_cea_cb = _eqsc_parse_row("eqsc_parse_cea", "CEA 地震预警")
+    win.eqsc_parse_cea_pr_cb = _eqsc_parse_row("eqsc_parse_cea_pr", "CEA 省局地震预警")
+    win.eqsc_parse_cwa_eew_cb = _eqsc_parse_row("eqsc_parse_cwa_eew", "CWA 地震预警")
+    win.eqsc_parse_jma_report_cb = _eqsc_parse_row("eqsc_parse_jma_report", "JMA 地震情报")
+    win.eqsc_parse_jma_tsunami_cb = _eqsc_parse_row("eqsc_parse_jma_tsunami", "JMA 海啸情报")
+    win.eqsc_parse_cenc_cb = _eqsc_parse_row("eqsc_parse_cenc", "CENC 地震列表")
+    win.eqsc_parse_cenc_ir_cb = _eqsc_parse_row("eqsc_parse_cenc_ir", "CENC 烈度速报")
+    win.eqsc_parse_cwa_cb = _eqsc_parse_row("eqsc_parse_cwa", "CWA 地震列表")
+    win.eqsc_parse_hko_cb = _eqsc_parse_row("eqsc_parse_hko", "HKO 地震列表")
+    win.eqsc_parse_usgs_cb = _eqsc_parse_row("eqsc_parse_usgs", "USGS 地震列表")
+    win.eqsc_parse_emsc_cb = _eqsc_parse_row("eqsc_parse_emsc", "EMSC 地震列表")
+    win.eqsc_parse_typhoon_cb = _eqsc_parse_row("eqsc_parse_typhoon", "NMC 台风")
+    win.eqsc_parse_volcano_cb = _eqsc_parse_row("eqsc_parse_volcano", "JMA 火山", default=False)
+    eq_panel_layout.addWidget(group_eqsc)
+    scroll_layout.addWidget(win.ds_panel_eqsc)
     win._yield_to_main_loop()
 
 

@@ -489,7 +489,7 @@ def _localize_tsunami_level(level: Any) -> str:
 
 
 def _fetch_tsunami_remarks(html_url: str) -> str:
-    """从 NMEFC html_url 拉取备注正文（对齐 WeJet）。"""
+    """从 NMEFC html_url 拉取备注正文（对齐 Whews）。"""
     if not html_url or not isinstance(html_url, str):
         return ""
     try:

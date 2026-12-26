@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""WeJet 适配器入口（实现见 adapters.whews）。"""
+"""Whews 适配器入口（实现见 adapters.whews）。"""
 from __future__ import annotations
 
 from adapters.whews import (  # noqa: F401

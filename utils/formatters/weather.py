@@ -3,6 +3,7 @@
 """气象预警 / 火山 / 通用字幕句式。"""
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Optional
 
 from utils.logger import get_logger

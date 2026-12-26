@@ -8,6 +8,7 @@ from config import (
     DATA_PROVIDER_WHEWS,
     DATA_PROVIDER_JIAN,
     DATA_PROVIDER_CAPQHT,
+    DATA_PROVIDER_EQSC,
     CAPQHT_SHORT_TO_PARSE_FLAG,
     pancakes_master_enabled,
 )
@@ -177,19 +178,22 @@ def reload_controls_from_config(win):
                 win.radio_provider_whews.setChecked(True)
             elif provider == DATA_PROVIDER_CAPQHT and hasattr(win, "radio_provider_capqht"):
                 win.radio_provider_capqht.setChecked(True)
+            elif provider == DATA_PROVIDER_EQSC and hasattr(win, "radio_provider_eqsc"):
+                win.radio_provider_eqsc.setChecked(True)
             else:
                 win.radio_provider_jian.setChecked(True)
         if hasattr(win, 'eqsc_login_token_entry'):
-            win.eqsc_login_token_entry.setText(
-                getattr(win.config.ws_config, 'eqsc_login_token', '') or ''
-            )
+            saved_rt = (getattr(win.config.ws_config, 'eqsc_refresh_token', '') or '').strip()
+            saved_lk = (getattr(win.config.ws_config, 'eqsc_login_token', '') or '').strip()
+            win.eqsc_login_token_entry.setText("" if saved_rt else saved_lk)
+            if hasattr(win, '_refresh_eqsc_auth_status_label'):
+                win._refresh_eqsc_auth_status_label(force=True)
         if hasattr(win, 'jian_login_token_entry'):
             saved_rt = (getattr(win.config.ws_config, 'jian_refresh_token', '') or '').strip()
             saved_lk = (getattr(win.config.ws_config, 'jian_login_token', '') or '').strip()
             win.jian_login_token_entry.setText("" if saved_rt else saved_lk)
             if hasattr(win, '_refresh_jian_auth_status_label'):
                 win._refresh_jian_auth_status_label(force=True)
-            win._refresh_eqsc_auth_status_label(force=True)
         for attr, cfg_name in [
             ('whews_parse_jma_eew_cb', 'whews_parse_jma_eew'),
             ('whews_parse_jma_cb', 'whews_parse_jma'),
@@ -341,6 +345,18 @@ def reload_controls_from_config(win):
         win.current_report_color = mc.report_color
         win.current_warning_color = mc.warning_color
         win.current_custom_text_color = getattr(mc, 'custom_text_color', '#01FF00')
+        # 气象意向：配置已开或软标记；再按当前主源对齐勾选
+        jian_w = getattr(win, "jian_parse_weather_cb", None)
+        whews_w = getattr(win, "whews_parse_weatheralarm_cb", None)
+        win._weather_wanted = bool(
+            getattr(mc, "_weather_wanted", False)
+            or (jian_w is not None and jian_w.isChecked())
+            or (whews_w is not None and whews_w.isChecked())
+            or bool(getattr(mc, "jian_parse_weather", False))
+            or bool(getattr(mc, "whews_parse_weatheralarm", False))
+        )
+        if hasattr(win, "_sync_weather_checkboxes_to_provider"):
+            win._sync_weather_checkboxes_to_provider()
     except Exception as e:
         logger.debug(f"刷新设置控件时部分项失败: {e}")
     finally:

@@ -7,7 +7,7 @@ WebSocket：wss://equake.top/（443，实时主通道；2.10 起不再 HTTP 轮�
 HTTP：仅按需（如烈度详情 intensityReportCENC；ntpCST 仅 HTTP）
 文档：https://equake.top/apidocs
 
-作为全局辅助数据源（非主提供者），可与 WeJet / Jian Project 等并存；同机构事件走跨源融合。
+可作为主数据源选用；同机构事件走跨源融合。
 """
 
 from __future__ import annotations
@@ -158,8 +158,13 @@ def _extract_list_entry(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if nos:
         nos.sort(key=lambda x: x[0])
         return nos[0][1]
-    if isinstance(data.get("data"), dict):
-        return _extract_list_entry(data["data"])
+    nested = data.get("data")
+    if isinstance(nested, dict):
+        return _extract_list_entry(nested)
+    if isinstance(nested, list):
+        for item in nested:
+            if isinstance(item, dict):
+                return item
     return None
 
 
@@ -245,12 +250,19 @@ class EqscAdapter(BaseAdapter):
         try:
             from config import Config
 
-            login = (getattr(Config().ws_config, "eqsc_login_token", "") or "").strip()
+            ws = Config().ws_config
+            login = (getattr(ws, "eqsc_login_token", "") or "").strip()
+            refresh = (getattr(ws, "eqsc_refresh_token", "") or "").strip()
+            refresh_exp = float(getattr(ws, "eqsc_refresh_expire_at", 0) or 0)
         except Exception:
-            login = ""
-        if not login:
+            login, refresh, refresh_exp = "", "", 0.0
+        if not login and not refresh:
             return {}
-        ok, headers, msg = eqsc_auth_headers(login)
+        ok, headers, msg = eqsc_auth_headers(
+            login,
+            persisted_refresh=refresh,
+            persisted_refresh_expire_at=refresh_exp,
+        )
         if not ok:
             logger.debug(f"[EQSC] 获取鉴权头失败: {msg}")
             return {}
@@ -279,7 +291,9 @@ class EqscAdapter(BaseAdapter):
             "request_authentication",
             "respond_authentication",
             "authentication_result",
+            "authenticate",
             "request_data",
+            "error",
             "disconnect_reason",
             "ping",
             "pong",
@@ -294,7 +308,13 @@ class EqscAdapter(BaseAdapter):
                 inner_type = str(data_field.get("type") or data_field.get("scope") or "").strip()
                 if inner_type and inner_type in EQSC_TYPE_MAP:
                     scope = inner_type
-                    payload = data_field.get("data") if isinstance(data_field.get("data"), dict) else data_field
+                    inner_data = data_field.get("data")
+                    if isinstance(inner_data, dict):
+                        payload = inner_data
+                    elif isinstance(inner_data, list):
+                        payload = next((x for x in inner_data if isinstance(x, dict)), data_field)
+                    else:
+                        payload = data_field
                 elif any(
                     k in data_field
                     for k in ("EventID", "Title", "No1", "typhoon", "volcanoes", "areas", "Control")
@@ -303,6 +323,11 @@ class EqscAdapter(BaseAdapter):
                     scope = str(raw_data.get("scope") or msg_type or "").strip()
                 else:
                     payload = data_field
+            elif isinstance(data_field, list):
+                first = next((x for x in data_field if isinstance(x, dict)), None)
+                if first is None:
+                    return None
+                payload = first
             scope = str(scope or raw_data.get("scope") or "").strip()
         else:
             # 标准推送 {"type":"eewCEA","data":{...}}：解包 data，避免把信封当业务体
@@ -312,12 +337,33 @@ class EqscAdapter(BaseAdapter):
                 data_field = raw_data.get("data")
                 if isinstance(data_field, dict):
                     payload = data_field
+                elif isinstance(data_field, list):
+                    # eqlist* 等：data 可能是事件数组，取首条 dict
+                    first = next((x for x in data_field if isinstance(x, dict)), None)
+                    if first is None:
+                        return None
+                    payload = first
                 elif data_field is None:
                     payload = {
                         k: v
                         for k, v in raw_data.items()
                         if k not in ("type", "md5", "timestamp", "time")
                     }
+                elif isinstance(data_field, str) and data_field.strip():
+                    # 偶发 data 为 JSON 字符串
+                    try:
+                        inner = json.loads(data_field)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        return None
+                    if isinstance(inner, dict):
+                        payload = inner
+                    elif isinstance(inner, list):
+                        first = next((x for x in inner if isinstance(x, dict)), None)
+                        if first is None:
+                            return None
+                        payload = first
+                    else:
+                        return None
                 else:
                     return None
 
@@ -365,11 +411,19 @@ class EqscAdapter(BaseAdapter):
                 try:
                     from config import Config
 
-                    login = (getattr(Config().ws_config, "eqsc_login_token", "") or "").strip()
+                    ws = Config().ws_config
+                    login = (getattr(ws, "eqsc_login_token", "") or "").strip()
+                    refresh = (getattr(ws, "eqsc_refresh_token", "") or "").strip()
+                    refresh_exp = float(getattr(ws, "eqsc_refresh_expire_at", 0) or 0)
                 except Exception:
-                    login = ""
-                if login:
-                    detail = self.fetch_intensity_detail(str(result["event_id"]), login)
+                    login, refresh, refresh_exp = "", "", 0.0
+                if login or refresh:
+                    detail = self.fetch_intensity_detail(
+                        str(result["event_id"]),
+                        login,
+                        persisted_refresh=refresh,
+                        persisted_refresh_expire_at=refresh_exp,
+                    )
                     if detail:
                         return detail
                 # 详情失败：清列表指纹以便后续轮询重试，不展示 lat/lon=0 的摘要
@@ -392,14 +446,21 @@ class EqscAdapter(BaseAdapter):
     def fetch_intensity_detail(
         self,
         event_id: str,
-        login_key: str,
+        login_key: str = "",
         timeout: float = 12.0,
+        *,
+        persisted_refresh: str = "",
+        persisted_refresh_expire_at: float = 0.0,
     ) -> Optional[Dict[str, Any]]:
         """HTTP 拉取 CENC 烈度速报详情。"""
         eid = str(event_id or "").strip()
         if not eid:
             return None
-        ok, headers, msg = eqsc_auth_headers(login_key)
+        ok, headers, msg = eqsc_auth_headers(
+            login_key,
+            persisted_refresh=persisted_refresh,
+            persisted_refresh_expire_at=persisted_refresh_expire_at,
+        )
         if not ok:
             logger.warning(f"[EQSC] 烈度详情鉴权失败: {msg}")
             return None
@@ -748,16 +809,33 @@ class EqscAdapter(BaseAdapter):
         return result
 
     def _parse_jma_tsunami(self, data: Dict[str, Any], source_type: str) -> Optional[Dict[str, Any]]:
-        """解析 JMA 海啸情报。"""
+        """解析 JMA 海啸情报（EQSC：areas / cancelled / expiresAt / eventID / time）。"""
         areas = data.get("areas") if isinstance(data.get("areas"), list) else []
         if not areas and isinstance(data.get("data"), dict):
             areas = data["data"].get("areas") if isinstance(data["data"].get("areas"), list) else []
 
+        cancelled = _to_bool(data.get("cancelled"))
+        expires_raw = data.get("expiresAt")
+        expires_s = str(expires_raw).strip().lower() if expires_raw is not None else ""
+        # 已取消且无区域，或 expiresAt 显式 null/空：不入展示（与 Wolfx 过期跳过一致）
+        if cancelled and not areas:
+            logger.debug("[EQSC] jma_tsunami 已取消且无区域，跳过")
+            return None
+        if expires_s in ("null", "none", "") and not areas and cancelled:
+            logger.debug("[EQSC] jma_tsunami 已失效，跳过")
+            return None
+
         detail = self._build_tsunami_detail(areas)
-        fp = detail[:120]
+        event_id = str(data.get("eventID") or data.get("EventID") or "").strip()
+        time_raw = str(data.get("time") or data.get("register") or "").strip()
+        shock_time = timezone_utils.jst_to_display(time_raw) if time_raw else ""
+        fp = f"{event_id}|{shock_time}|{detail[:80]}|{cancelled}"
         if self._last_list_fp.get(source_type) == fp:
             return None
         self._last_list_fp[source_type] = fp
+
+        if not detail and not event_id:
+            return None
 
         return self._base_result(
             source_type,
@@ -767,9 +845,10 @@ class EqscAdapter(BaseAdapter):
             longitude=0,
             depth=0,
             place_name=detail or "海啸情报",
-            shock_time="",
+            shock_time=shock_time,
             is_tsunami=True,
-            event_id=f"{_stable_event_id('eqsc_tsunami', fp)}",
+            cancel=cancelled,
+            event_id=event_id or f"{_stable_event_id('eqsc_tsunami', fp)}",
             raw_data=data,
         )
 

@@ -46,7 +46,7 @@ def get_parsed_status_keys(win):
     """返回本会话已成功解析过的设置页状态键集合。"""
     return set(win._parsed_status_keys)
 def get_whews_cea_auth_status(win):
-    """返回 WeJet CEA App 鉴权状态：(none|pending|ok|failed, message)。"""
+    """返回 Whews CEA App 鉴权状态：(none|pending|ok|failed, message)。"""
     try:
         if win.ws_manager and hasattr(win.ws_manager, "get_whews_cea_auth_status"):
             return win.ws_manager.get_whews_cea_auth_status()

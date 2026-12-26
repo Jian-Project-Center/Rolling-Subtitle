@@ -17,7 +17,9 @@ from config import (
     DATA_PROVIDER_WHEWS,
     DATA_PROVIDER_JIAN,
     DATA_PROVIDER_CAPQHT,
+    DATA_PROVIDER_EQSC,
     CAPQHT_MASTER_KEY,
+    EQSC_WS_URL,
     JIAN_ENDPOINT_MODE_AUTO,
     JIAN_ENDPOINT_MODE_PRIMARY,
     JIAN_ENDPOINT_MODE_BACKUP,
@@ -33,17 +35,79 @@ from gui.qt_light_theme import show_info, show_warning
 
 logger = get_logger()
 
-from gui.settings.ui_chrome import (  # noqa: F401 — 旧路径 re-export
+from gui.settings.ui_chrome import (  # noqa: F401 — 旧路径 re-export，供各 tab 经 window 取样式/滚动壳
+    COLOR_PAGE_BG,
+    COLOR_CARD_BG,
+    COLOR_INPUT_BG,
+    COLOR_TEXT,
+    COLOR_TEXT_SECONDARY,
+    COLOR_BORDER,
+    COLOR_ACCENT,
+    COLOR_ACCENT_HOVER,
+    COLOR_ACCENT_PRESSED,
+    COLOR_LINK,
+    MARGIN_TAB,
+    SPACING_TAB,
+    SPACING_BLOCK,
+    GROUP_MARGINS,
+    GROUP_SPACING,
+    SETTINGS_DEFAULT_WIDTH,
+    SETTINGS_MAX_WIDTH,
+    SETTINGS_MIN_WIDTH,
+    _ContentWidthTabBar,
+    _FittingScrollArea,
+    _prepare_scroll_body,
+    _prep_groupbox,
+    _prep_card_block,
+    _apply_group_layout,
+    _make_settings_tab_shell,
+    _add_tab_save_row,
+    _begin_defer_widget_styles,
+    _is_deferring_widget_styles,
+    _flush_deferred_widget_styles,
     _set_widget_style,
+    _get_deduplicated_font_list,
+    _font_base_name,
     prefetch_settings_assets,
     _AUDIO_TIER_TTS,
+    STYLE_INNER_BLOCK,
+    STYLE_CLEAR_CHILD_BG,
+    STYLE_TAB_WIDGET,
+    STYLE_SECTION_TITLE,
+    STYLE_CARD_SUBHEAD,
+    STYLE_LABEL,
+    STYLE_HINT,
+    STYLE_VALUE,
+    STYLE_CHECKBOX,
+    STYLE_CHECKBOX_SOURCE,
+    STYLE_CHECKBOX_LOG,
+    STYLE_CHECKBOX_SMALL,
+    STYLE_RADIO,
+    STYLE_SLIDER,
+    STYLE_SPINBOX,
+    STYLE_COMBOBOX,
+    STYLE_LINEEDIT,
+    STYLE_PLAINTEXT,
+    STYLE_GROUPBOX,
+    STYLE_SOURCE_TITLE,
+    STYLE_ABOUT_ITEM,
+    STYLE_STATUS_CONNECTED,
+    STYLE_STATUS_DISCONNECTED,
+    STYLE_STATUS_NEUTRAL,
+    STYLE_PROVIDER_RADIO,
+    STYLE_SAVE_BTN,
+    STYLE_SECONDARY_BTN,
+    STYLE_CANCEL_BTN,
+    STYLE_SELECT_ALL_BTN,
+    STYLE_AUDIO_COMPACT_BTN,
+    STYLE_AUDIO_FILE_BTN,
 )
 
 class SettingsWindow(SettingsAuthMixin, QDialog):
     """设置窗口"""
 
     # 后台线程鉴权结果回主线程（勿在非 GUI 线程直接改控件）
-    eqsc_auth_test_finished = pyqtSignal(bool, str, str)
+    eqsc_auth_test_finished = pyqtSignal(bool, str, str, float)  # ok, message, refresh_token, expire_at
     jian_auth_test_finished = pyqtSignal(bool, str, str, float)  # ok, message, refresh_token, expire_at
 
     def __init__(self, parent=None, *, defer_secondary_tabs: bool = False):
@@ -325,7 +389,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         return JIAN_ENDPOINT_MODE_AUTO
 
     def _current_whews_endpoint_mode_from_ui(self) -> str:
-        """从设置页单选读取 WeJet 服务器选择。"""
+        """从设置页单选读取 Whews 服务器选择。"""
         if hasattr(self, "radio_whews_ep_primary") and self.radio_whews_ep_primary.isChecked():
             return WHEWS_ENDPOINT_MODE_PRIMARY
         if hasattr(self, "radio_whews_ep_backup") and self.radio_whews_ep_backup.isChecked():
@@ -338,6 +402,8 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         return _impl(self)
     def _current_data_provider_from_ui(self) -> str:
         """从设置页单选框读取当前数据源提供者。"""
+        if hasattr(self, "radio_provider_eqsc") and self.radio_provider_eqsc.isChecked():
+            return DATA_PROVIDER_EQSC
         if hasattr(self, "radio_provider_capqht") and self.radio_provider_capqht.isChecked():
             return DATA_PROVIDER_CAPQHT
         if hasattr(self, "radio_provider_jian") and self.radio_provider_jian.isChecked():
@@ -348,7 +414,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
 
     def _apply_main_provider_connection_flags(self) -> None:
         """
-        按顶部主数据源三选一写入连接开关：选中者启用，其余关闭。
+        按顶部主数据源写入连接开关：选中者启用，其余关闭。
         不再依赖面板内单独的 /all 勾选框。
         """
         provider = self._current_data_provider_from_ui()
@@ -358,6 +424,7 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
         self.config.enabled_sources[WHEWS_MASTER_KEY] = False
         self.config.enabled_sources[JIAN_MASTER_KEY] = False
         self.config.enabled_sources[CAPQHT_MASTER_KEY] = False
+        self.config.enabled_sources[EQSC_WS_URL] = False
         for u in WHEWS_WS_URLS:
             self.config.enabled_sources[u] = False
         if hasattr(self.config, "_disable_whews_dedicated_endpoints"):
@@ -366,6 +433,8 @@ class SettingsWindow(SettingsAuthMixin, QDialog):
             self.config.enabled_sources[WHEWS_MASTER_KEY] = True
         elif provider == DATA_PROVIDER_CAPQHT:
             self.config.enabled_sources[CAPQHT_MASTER_KEY] = True
+        elif provider == DATA_PROVIDER_EQSC:
+            self.config.enabled_sources[EQSC_WS_URL] = True
         else:
             self.config.enabled_sources[JIAN_MASTER_KEY] = True
 

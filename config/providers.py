@@ -10,9 +10,12 @@ from config.constants import (
     CAPQHT_MASTER_KEY,
     CAPQHT_SHORT_TO_PARSE_FLAG,
     DATA_PROVIDER_CAPQHT,
+    DATA_PROVIDER_EQSC,
     DATA_PROVIDER_JIAN,
     DATA_PROVIDER_WHEWS,
     DATA_PROVIDERS,
+    EQSC_PARSE_FLAGS,
+    EQSC_WS_URL,
     JIAN_MASTER_KEY,
     JIAN_SHORT_TO_PARSE_FLAG,
     P2PQUAKE_WSS_URL,
@@ -52,12 +55,14 @@ def normalize_data_provider(value: Any) -> str:
         return DATA_PROVIDER_JIAN
     if v in ("capqht", "capquake", "cap-quake", "cap_quake"):
         return DATA_PROVIDER_CAPQHT
+    if v in ("eqsc", "equake", "equake.top"):
+        return DATA_PROVIDER_EQSC
     if v in DATA_PROVIDERS:
         return v
     return DATA_PROVIDER_JIAN
 
 def is_whews_all_enabled(enabled_sources: Dict[str, Any]) -> bool:
-    """WeJet /ws/all 是否启用（兼容旧版以完整 URL 为键的配置）。"""
+    """Whews /ws/all 是否启用（兼容旧版以完整 URL 为键的配置）。"""
     if not isinstance(enabled_sources, dict):
         return False
     if enabled_sources.get(WHEWS_MASTER_KEY, False):
@@ -91,12 +96,18 @@ def enforce_weather_source_mutex(message_config: Any, prefer: str = "") -> str:
             setattr(message_config, flag, False)
     return keep
 
-def sync_weather_source_to_provider(message_config: Any, provider: Any) -> str:
+def sync_weather_source_to_provider(
+    message_config: Any,
+    provider: Any,
+    *,
+    weather_wanted: Any = None,
+) -> str:
     """
     主数据源切换时迁移气象预警勾选：
-    若原先任一主源气象已开启，则改开当前主源气象并关闭另一侧；
-    原先都未开则保持关闭。返回当前启用的气象源键（jian / whews / ''）。
-    CAPQHT 无中央台气象源：切到 CAPQHT 时关闭两侧气象勾选。
+    若用户希望启用气象（当前已勾选，或 CAPQHT 期间保留的意向），
+    则改开当前主源气象并关闭另一侧；否则保持关闭。
+    返回当前启用的气象源键（jian / whews / ''）。
+    CAPQHT / EQSC 无中央台气象源：切到它们时关闭两侧勾选，但保留意向以便切回主源后恢复。
     """
     provider = normalize_data_provider(provider)
     jian_flag = WEATHER_SOURCE_FLAGS["jian"]
@@ -104,14 +115,22 @@ def sync_weather_source_to_provider(message_config: Any, provider: Any) -> str:
     any_on = bool(getattr(message_config, jian_flag, False)) or bool(
         getattr(message_config, whews_flag, False)
     )
-    if provider == DATA_PROVIDER_CAPQHT:
+    if any_on:
+        setattr(message_config, "_weather_wanted", True)
+    if weather_wanted is not None:
+        setattr(message_config, "_weather_wanted", bool(weather_wanted))
+    wanted = bool(getattr(message_config, "_weather_wanted", False)) or any_on
+
+    if provider in (DATA_PROVIDER_CAPQHT, DATA_PROVIDER_EQSC):
         if hasattr(message_config, jian_flag):
             setattr(message_config, jian_flag, False)
         if hasattr(message_config, whews_flag):
             setattr(message_config, whews_flag, False)
         return ""
-    if not any_on:
+    if not wanted:
+        setattr(message_config, "_weather_wanted", False)
         return ""
+    setattr(message_config, "_weather_wanted", True)
     if provider == DATA_PROVIDER_WHEWS:
         if hasattr(message_config, whews_flag):
             setattr(message_config, whews_flag, True)
@@ -126,8 +145,9 @@ def sync_weather_source_to_provider(message_config: Any, provider: Any) -> str:
 
 MAIN_JMA_REPORT_PARSE_FLAGS: Tuple[str, ...] = (
     "jian_parse_jma",   # Jian Project /jma → jma_eq
-    "whews_parse_jma",  # WeJet /ws/jma → jma_eq
+    "whews_parse_jma",  # Whews /ws/jma → jma_eq
     "capqht_parse_jma_report",  # CAPQHT jma_report → jma_eq
+    "eqsc_parse_jma_report",  # EQSC jma_report → jma_eq
 )
 
 P2P_JMA_REPORT_PARSE_FLAG = "p2pquake_parse_551"
@@ -233,7 +253,7 @@ def pancakes_master_enabled(enabled_sources: Dict[str, Any]) -> bool:
     return bool(enabled_sources.get(PANCAKES_WS_ALL_URL, False))
 
 def aux_sources_enabled(enabled_sources: Dict[str, Any]) -> bool:
-    """辅助数据源总开关（Wolfx / EQSC / P2PQuake / PancakesAPI）；缺省视为开启以兼容旧配置。"""
+    """辅助数据源总开关（Wolfx / P2PQuake / PancakesAPI）；缺省视为开启以兼容旧配置。"""
     if not isinstance(enabled_sources, dict):
         return True
     if AUX_SOURCES_MASTER_KEY not in enabled_sources:
@@ -290,6 +310,21 @@ def any_capqht_source_enabled(config: "Config") -> bool:
     if not config.enabled_sources.get(CAPQHT_MASTER_KEY, False):
         return False
     return _any_capqht_parse_flag_enabled(config)
+
+def _any_eqsc_parse_flag_enabled(config: "Config") -> bool:
+    mc = config.message_config
+    for flag in EQSC_PARSE_FLAGS:
+        if bool(getattr(mc, flag, True)):
+            return True
+    return False
+
+def any_eqsc_source_enabled(config: "Config") -> bool:
+    """EQSC 主源是否应建连（主提供者 + 总开关 + 至少一项子源）。"""
+    if config.get_active_data_provider() != DATA_PROVIDER_EQSC:
+        return False
+    if not config.enabled_sources.get(EQSC_WS_URL, False):
+        return False
+    return _any_eqsc_parse_flag_enabled(config)
 
 def p2pquake_master_enabled(enabled_sources: Dict[str, Any]) -> bool:
     """

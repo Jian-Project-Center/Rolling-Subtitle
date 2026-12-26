@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-WeJet CEA App 内置凭证（仅本软件使用，不对外暴露设置项）。
+Whews CEA App 内置凭证（仅本软件使用，不对外暴露设置项）。
 
 通过 /ws/cea_all 一次鉴权同时覆盖 CEA 与 CEA-PR。
 """

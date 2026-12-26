@@ -3,10 +3,13 @@
 """滚动字幕：正文字体解析与文本/角标绘制。"""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from PyQt5.QtCore import Qt, QRectF
-from PyQt5.QtGui import QPainter, QFont, QColor, QPixmap, QFontMetrics, QFontDatabase
+from PyQt5.QtGui import (
+    QPainter, QFont, QColor, QPixmap, QFontMetrics, QFontDatabase, QImage,
+)
 
 from utils.logger import get_logger
 from gui.scrolling.fonts import resolve_font_family
@@ -58,7 +61,7 @@ def _clear_lead_badge_if_not_alert_hint_content(widget):
     其它任意字幕（含速报/气象/海啸等）不得保留红条，避免模拟预警后轮播提前 return 未清状态。
     """
     try:
-        if getattr(self, "_text_segment_paint", None):
+        if getattr(widget, "_text_segment_paint", None):
             return
         if widget.current_message_type != "warning":
             widget.set_lead_earthquake_badge_flashing(False)
@@ -67,7 +70,7 @@ def _clear_lead_badge_if_not_alert_hint_content(widget):
 
 def _get_lead_badge_width(widget):
     """左侧「地震预警」红条宽度；未启用时返回 0。"""
-    if not getattr(self, "_lead_badge_enabled", False):
+    if not getattr(widget, "_lead_badge_enabled", False):
         return 0
     try:
         bf = QFont(widget.font)
@@ -117,7 +120,7 @@ def _paint_content(widget, painter: QPainter):
         text_x = base_x
         image_x = base_x
         if widget.current_image:
-            if getattr(self, '_image_after_text', False):
+            if getattr(widget, '_image_after_text', False):
                 text_x = base_x
                 image_x = base_x + widget._cached_text_width + 10
             else:
@@ -136,7 +139,7 @@ def _paint_content(widget, painter: QPainter):
 
         painter.setFont(widget._render_font)
         painter.setRenderHint(QPainter.TextAntialiasing)
-        seg_paint = getattr(self, "_text_segment_paint", None)
+        seg_paint = getattr(widget, "_text_segment_paint", None)
         if seg_paint:
             x_draw = text_x
             for piece, qcol, _adv in seg_paint:
@@ -217,22 +220,22 @@ def _render_text_to_image(widget, text: str, color: QColor):
             bbox = pil_font.getbbox(text)
         else:
             temp_img = Image.new('RGBA', (1, 1), (0, 0, 0, 0))
-            temp_draw = ImageDrawidget.Draw(temp_img)
-            bbox = temp_drawidget.textbbox((0, 0), text, font=pil_font)
+            temp_draw = ImageDraw.Draw(temp_img)
+            bbox = temp_draw.textbbox((0, 0), text, font=pil_font)
         pad_h = max(20, int(font_size * 0.6))
         pad_v = max(20, int(font_size * 0.5))
         text_width = bbox[2] - bbox[0] + pad_h
         text_height = bbox[3] - bbox[1] + pad_v
         img = Image.new('RGBA', (text_width, text_height), (0, 0, 0, 0))
-        draw = ImageDrawidget.Draw(img)
+        draw = ImageDraw.Draw(img)
         rgb = (color.red(), color.green(), color.blue())
-        drawidget.text((pad_h // 2, pad_v // 2), text, fill=rgb, font=pil_font)
+        draw.text((pad_h // 2, pad_v // 2), text, fill=rgb, font=pil_font)
         img_bytes = img.tobytes("raw", "RGBA")
         qimg = QImage(img_bytes, text_width, text_height, QImage.Format_RGBA8888).copy()
         pixmap = QPixmap.fromImage(qimg)
         with widget._text_texture_cache_lock:
             widget._text_texture_cache[cache_key] = pixmap
-            max_tex = int(getattr(self, "_text_texture_cache_max", 12) or 12)
+            max_tex = int(getattr(widget, "_text_texture_cache_max", 12) or 12)
             while len(widget._text_texture_cache) > max_tex:
                 widget._text_texture_cache.popitem(last=False)
         widget._cached_text_width = text_width

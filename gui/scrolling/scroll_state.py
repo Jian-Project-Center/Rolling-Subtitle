@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QWidget
 from PyQt5.QtCore import QTimer, QElapsedTimer
 
 from utils.logger import get_logger
@@ -81,7 +81,7 @@ def _compute_timer_interval(widget):
 def _sync_timer_to_screen(widget, *, force_log: bool = False):
     """根据当前屏刷新率与目标 fps 更新定时器间隔。"""
     new_interval = widget._compute_timer_interval()
-    old = getattr(self, "_timer_interval", None)
+    old = getattr(widget, "_timer_interval", None)
     widget._timer_interval = new_interval
     try:
         if widget.timer.isActive() and widget.timer.interval() != new_interval:
@@ -105,9 +105,9 @@ def _bind_screen_change_handler(widget):
             # 尚未有原生窗口时稍后再试
             QTimer.singleShot(200, widget._bind_screen_change_handler)
             return
-        if getattr(self, "_screen_change_bound_handle", None) is handle:
+        if getattr(widget, "_screen_change_bound_handle", None) is handle:
             return
-        old = getattr(self, "_screen_change_bound_handle", None)
+        old = getattr(widget, "_screen_change_bound_handle", None)
         if old is not None:
             try:
                 old.screenChanged.disconnect(widget._on_window_screen_changed)
@@ -137,9 +137,9 @@ def _on_window_screen_changed(widget, screen):
             hz = widget._screen_refresh_hz()
         dpr_q = widget._device_pixel_ratio_q()
         changed = (
-            name != getattr(self, "_last_screen_name", None)
-            or abs(hz - getattr(self, "_last_screen_hz", 0.0)) >= 0.5
-            or dpr_q != getattr(self, "_last_dpr_q", 100)
+            name != getattr(widget, "_last_screen_name", None)
+            or abs(hz - getattr(widget, "_last_screen_hz", 0.0)) >= 0.5
+            or dpr_q != getattr(widget, "_last_dpr_q", 100)
         )
         widget._last_screen_name = name
         widget._last_screen_hz = hz
@@ -189,7 +189,7 @@ def _ensure_timer_running(widget):
 
 def showEvent(widget, event):
     """窗口显示时恢复定时器（供 ScrollingText / ScrollingTextCPU 共用）"""
-    QWidget.showEvent(self, event)
+    QWidget.showEvent(widget, event)
     widget._bind_screen_change_handler()
     widget._sync_timer_to_screen()
     widget.update()  # 确保显示时至少重绘一次（解决 CPU 渲染窗口不显示）
@@ -199,7 +199,7 @@ def showEvent(widget, event):
 def hideEvent(widget, event):
     """窗口隐藏/最小化时暂停定时器（供 ScrollingText / ScrollingTextCPU 共用）"""
     widget._ensure_timer_stopped()
-    QWidget.hideEvent(self, event)
+    QWidget.hideEvent(widget, event)
 
 def _scroll(widget, *, force_immediate_paint: bool = False):
     """滚动动画（由 QTimer 调用，供 ScrollingText / ScrollingTextCPU 共用）。
@@ -223,7 +223,7 @@ def _scroll(widget, *, force_immediate_paint: bool = False):
     move_distance = -pixels_per_second * delta_time
     widget.x_position += move_distance
     total_width = 0
-    if getattr(self, '_image_after_text', False) and widget.current_image and widget.current_text:
+    if getattr(widget, '_image_after_text', False) and widget.current_image and widget.current_text:
         total_width = widget._cached_text_width + 10 + widget._cached_image_width
     else:
         if widget.current_image:
@@ -237,7 +237,7 @@ def _scroll(widget, *, force_immediate_paint: bool = False):
             widget._is_scrolling = False
         widget.scroll_completed.emit()
         return
-    getattr(self, '_refresh_offscreen_image', lambda: None)()
+    getattr(widget, '_refresh_offscreen_image', lambda: None)()
     if force_immediate_paint:
         widget.repaint()
     else:

@@ -3,8 +3,10 @@
 """地震速报 / 海啸等 report 类字幕句式。"""
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Optional
 
+from utils import timezone_utils
 from utils.logger import get_logger
 from utils.jma_shindo import jma_special_eq_organization
 

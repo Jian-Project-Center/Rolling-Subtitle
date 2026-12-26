@@ -1,6 +1,6 @@
 # 地震情报实况栏
 
-当前版本：**v2.11.0**
+当前版本：**v2.11.1**
 
 > [!WARNING]
 > 软件目前仍处于测试阶段，无法保证软件稳定性。
@@ -12,15 +12,15 @@
 
 地震情报实况栏（Rolling Subtitle）是一款 Windows 桌面端滚动字幕工具：通过 WebSocket / HTTP 聚合多个数据源，在屏幕上实时展示地震预警、速报、海啸、火山及气象等信息，并可选 TTS、NHK/JMA 专属提示音与系统通知反馈。本项目基于 **PyQt5**开发。
 
-使用说明见 Wiki：[GitHub](https://github.com/Jian11323/Rolling-Subtitle/wiki) · [Gitee](https://gitee.com/jian0786/Rolling-Subtitle/wikis)
+使用说明见 Wiki：[GitHub](https://github.com/Jian-Project-Center/Rolling-Subtitle/wiki) · [Gitee](https://gitee.com/jian0786/Rolling-Subtitle/wikis)
 
 ## 下载
 
 - 介绍页（安装包 / 便携版）：[sismotide.top/rolling-subtitle](https://sismotide.top/rolling-subtitle)
 - 安装包：https://sismotide.top/rolling-update/Setup_Rolling_Subtitle.exe
-- 便携版：https://sismotide.top/rolling-update/Rolling_Subtitle_Portable_v2.11.0.zip
-- GitHub Release：[v2.11.0](https://github.com/Jian11323/Rolling-Subtitle/releases/tag/v2.11.0)
-- Gitee Release：[v2.11.0](https://gitee.com/jian0786/Rolling-Subtitle/releases/tag/v2.11.0)
+- 便携版：https://sismotide.top/rolling-update/Rolling_Subtitle_Portable_v2.11.1.zip
+- GitHub Release：[v2.11.1](https://github.com/Jian-Project-Center/Rolling-Subtitle/releases/tag/v2.11.1)
+- Gitee Release：[v2.11.1](https://gitee.com/jian0786/Rolling-Subtitle/releases/tag/v2.11.1)
 
 ## 功能
 
@@ -30,10 +30,10 @@
 
 ### 数据接入
 
-- **主数据源（二选一）**：WeJet、Jian Project（默认）；切换主数据源后自动清空消息缓冲并重新订阅；保存后按所选主源启用连接。
-- **辅助数据源**：可与主源并行启用 CAPQHT、Wolfx、EQSC、P2PQuake、PancakesAPI、台风 HTTP、CENC 烈度速报等独立通道；各源解析范围可单独配置。EQSC 实时走 `wss://equake.top/v1`（含 JMA / CEA / CEA 省局 / CWA 预警与多台网列表等；`ntpCST` 仅 HTTP）；与主源等同机构通道**可并存**，字幕缓冲按同事件跨源融合（优先展示优先级更高的源，不互斥关掉解析开关）。P2PQuake 解析地震情报（551）与海啸预报（552）；地震情报（551）与主数据源 JMA 情报互斥。
-- **气象预警源（互斥）**：Jian / WeJet 单独选用，避免同类信息重复推送。
-- **国际及地区机构速报**：支持 USGS、EMSC、HKO、GFZ、USP、CWA、KMA、BMKG、GeoNet、INGV、PTWC 等机构信息，经主聚合服务或辅助通道接入。
+- **主数据源（四选一）**：Whews、Jian Project（默认）、CAPQHT、EQSC；切换主数据源后自动清空消息缓冲并重新订阅；保存后按所选主源启用连接。EQSC 实时走 `wss://equake.top/v1`（含 JMA / CEA / CEA 省局 / CWA 预警与多台网列表等）；在 equake.top/auth 申请临时密钥（约 5 分钟、仅一次），点「连接」换取并本地保存长期 Token（约 180 天）。
+- **辅助数据源**：可与主源并行启用 Wolfx、P2PQuake、PancakesAPI、台风 HTTP、CENC 烈度速报等独立通道；各源解析范围可单独配置。与主源等同机构通道**可并存**，字幕缓冲按同事件跨源融合（优先展示优先级更高的源，不互斥关掉解析开关）。P2PQuake 解析地震情报（551）与海啸预报（552）；地震情报（551）与主数据源 JMA 情报互斥。
+- **气象预警源（互斥）**：Jian / Whews 单独选用，避免同类信息重复推送；CAPQHT / EQSC 无中央台气象源。
+- **国际及地区机构速报**：Jian 公开面保留 USGS、EMSC、HKO、GFZ、CWA、KMA 等；更多机构（BMKG、GeoNet、INGV、USP、PTWC 等）经 Whews / CAPQHT / EQSC 等通道接入。
 
 ### 界面与告警反馈
 
@@ -50,23 +50,18 @@
 ## 数据来源
 
 * 日本气象厅地震情报、海啸情报：[P2PQuake API](https://www.p2pquake.net/develop/json_api_v2/)
-* 日本地震预警（JMA）：[Wolfx](https://wolfx.jp/)、[WeJet](https://auth.beecld.com/)、[Jian Project](https://api.sismotide.top/)
+* 日本地震预警（JMA）：[Wolfx](https://wolfx.jp/)、[Whews](https://auth.beecld.com/)、[Jian Project](https://api.sismotide.top/)
 * 中国地震预警 / 速报：[中国预警网](https://www.cea.gov.cn/)、[中国地震台网中心](https://www.cenc.ac.cn/)、[Jian Project](https://api.sismotide.top/)
-* 气象预警：[中央气象台](https://www.nmc.cn/)、[WeJet](https://api.beecld.com)、[Jian Project](https://api.sismotide.top/)
+* 气象预警：[中央气象台](https://www.nmc.cn/)、[Whews](https://api.beecld.com)、[Jian Project](https://api.sismotide.top/)
 * 国外机构地震速报：
 [USGS](https://earthquake.usgs.gov/)
 [EMSC](https://www.seismicportal.eu/)
 [HKO](https://www.hko.gov.hk/)
 [GFZ](https://www.gfz.de/)
-[USP](https://www.moho.iag.usp.br/)
 [CWA](https://www.cwa.gov.tw/)
 [KMA](https://www.weather.go.kr/)
-[BMKG](https://www.bmkg.go.id/)
-[GeoNet](https://www.geonet.org.nz/)
-[INGV](https://www.ingv.it/)
-[PTWC](https://ptwc.weather.gov/) 
 [Jian Project](https://api.sismotide.top/)
-[WeJet](https://api.beecld.com/)
+[Whews](https://api.beecld.com/)
 
 ## 系统要求与性能模式
 
@@ -84,7 +79,7 @@
 
 | 模式 | 渲染 | 数据源与解析 | 告警反馈 |
 |------|------|--------------|----------|
-| **低性能** | CPU 软件渲染，30 fps | 仅保留当前主聚合源；关闭 Wolfx、EQSC、P2PQuake、Nowquake、PancakesAPI 等辅助连接；精简国际速报解析；HTTP 轮询间隔约 2.5 倍 | 默认关闭 TTS |
+| **低性能** | CPU 软件渲染，30 fps | 仅保留当前主聚合源；关闭 Wolfx、P2PQuake、Nowquake、PancakesAPI 等辅助连接；精简国际速报解析；HTTP 轮询间隔约 2.5 倍 | 默认关闭 TTS |
 | **中性能** | CPU 软件渲染，30 fps | 主聚合源 + 台风 HTTP 等常用辅助源；解析开关恢复程序默认 | 跟随默认设置 |
 | **高性能**（默认） | OpenGL 硬件渲染，60 fps | 启用全部可选 WebSocket / HTTP 源（含 Wolfx、P2PQuake、Nowquake 等）及完整解析 | 告警反馈为 TTS（默认可选手动开启） |
 | **极致** | OpenGL 硬件渲染，60 fps，2× MSAA | 与高性能相同的数据源与解析范围 | 开启 Toast 通知（告警反馈为 TTS，可选手动开启） |

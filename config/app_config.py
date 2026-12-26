@@ -50,7 +50,7 @@ class Config:
         self.log_config = LogConfig()
 
         # 数据源配置
-        # 当前选用的数据源提供者：whews / jian / capqht（三选一，默认 Jian Project）
+        # 当前选用的数据源提供者：whews / jian / capqht / eqsc（默认 Jian Project）
         self.data_provider: str = DATA_PROVIDER_JIAN
         self.whews_host_schema: int = WHEWS_HOST_SCHEMA
         self.enabled_sources: Dict[str, bool] = {}
@@ -189,7 +189,7 @@ class Config:
 
     def _enforce_public_ws_sources(self) -> List[str]:
         """
-        公开版连接策略：仅保留 WeJet / Jian / Wolfx / P2P / EQSC / Pancakes 等公开 WebSocket，
+        公开版连接策略：仅保留 Whews / Jian / Wolfx / P2P / EQSC / Pancakes 等公开 WebSocket，
         并仅保留已知 HTTP 拉取配置项。
         Returns:
             被移除的 URL 列表
@@ -202,7 +202,7 @@ class Config:
             if url in allowed_logical or is_jian_logical_key(url):
                 continue
             if self._is_websocket_url(url):
-                # WeJet URL 常带 ?token=，与无 query 的白名单做路径级匹配
+                # Whews URL 常带 ?token=，与无 query 的白名单做路径级匹配
                 if url in allowed_ws:
                     continue
                 if is_whews_all_url(url) or is_whews_cea_all_endpoint(url):
@@ -248,14 +248,14 @@ class Config:
         return _impl(self, *args, **kwargs)
 
     def get_whews_host(self) -> str:
-        """返回当前应连接的 WeJet 主机（含自动切换后的活动主机）。"""
+        """返回当前应连接的 Whews 主机（含自动切换后的活动主机）。"""
         mode = normalize_whews_endpoint_mode(
             getattr(self.ws_config, "whews_endpoint_mode", WHEWS_ENDPOINT_MODE_AUTO)
         )
         return whews_active_host(mode)
 
     def get_whews_endpoint_urls(self, host: Any = None) -> Dict[str, str]:
-        """WeJet 端点：配置键固定主服务器；运行时再按模式改写。"""
+        """Whews 端点：配置键固定主服务器；运行时再按模式改写。"""
         h = normalize_whews_host(host) if host is not None else WHEWS_HOST_PRIMARY
         token = (getattr(self.ws_config, "whews_token", "") or "").strip()
         return {"all": whews_ws_url("all", h, token=token)}
@@ -265,11 +265,12 @@ class Config:
         return normalize_data_provider(getattr(self, "data_provider", DATA_PROVIDER_JIAN))
 
     def _sync_main_provider_master_flags(self) -> None:
-        """按 DATA_PROVIDER 三选一对齐主源 master 开关，避免非活动源残留 True。"""
+        """按 DATA_PROVIDER 对齐主源 master 开关，避免非活动源残留 True。"""
         provider = self.get_active_data_provider()
         self.enabled_sources[JIAN_MASTER_KEY] = False
         self.enabled_sources[WHEWS_MASTER_KEY] = False
         self.enabled_sources[CAPQHT_MASTER_KEY] = False
+        self.enabled_sources[EQSC_WS_URL] = False
         for u in list(self.enabled_sources.keys()):
             if isinstance(u, str) and is_whews_all_url(u):
                 self.enabled_sources[u] = False
@@ -278,6 +279,9 @@ class Config:
             return
         if provider == DATA_PROVIDER_CAPQHT:
             self.enabled_sources[CAPQHT_MASTER_KEY] = True
+            return
+        if provider == DATA_PROVIDER_EQSC:
+            self.enabled_sources[EQSC_WS_URL] = True
             return
         self.enabled_sources[JIAN_MASTER_KEY] = True
 
@@ -288,10 +292,8 @@ class Config:
         if not u:
             return False
         low = u.lower()
-        # 辅助数据源（Wolfx / EQSC / P2PQuake / PancakesAPI）：总开关关闭时不可用
+        # 辅助数据源（Wolfx / P2PQuake / PancakesAPI）：总开关关闭时不可用
         if u == P2PQUAKE_WSS_URL or "api.p2pquake.net" in low:
-            return aux_sources_enabled(self.enabled_sources)
-        if "equake.top" in low:
             return aux_sources_enabled(self.enabled_sources)
         if (
             "wolfx.jp" in low
@@ -308,10 +310,10 @@ class Config:
         # 自定义数据源：与主提供者无关，始终可用
         if is_custom_data_source_url(u, self):
             return True
-        # CENC 烈度速报（Nowquake）：任意提供者下均可连接（不计入辅助三源）
+        # CENC 烈度速报（Nowquake）：任意提供者下均可连接（不计入辅助源）
         if u == NOWQUAKE_CENCINT_WSS_URL or "nowquake.cn" in low:
             return True
-        # 台风 HTTP：任意提供者下均可轮询（全局，与主提供者/辅助三源解耦）
+        # 台风 HTTP：任意提供者下均可轮询（全局，与主提供者/辅助源解耦）
         if (
             u == JIAN_TYPHOON_HTTP
             or JIAN_TYPHOON_HTTP in u
@@ -324,7 +326,9 @@ class Config:
             return u == JIAN_MASTER_KEY or u == JIAN_PROJECT_ALL_URL or is_jian_project_url(u)
         if provider == DATA_PROVIDER_CAPQHT:
             return u == CAPQHT_MASTER_KEY or u == CAPQHT_WS_ALL_URL or is_capqht_url(u)
-        if is_whews_url(u) or is_jian_project_url(u) or is_capqht_url(u):
+        if provider == DATA_PROVIDER_EQSC:
+            return u == EQSC_WS_URL or is_eqsc_url(u)
+        if is_whews_url(u) or is_jian_project_url(u) or is_capqht_url(u) or is_eqsc_url(u):
             return False
         return False
 
@@ -467,6 +471,9 @@ class Config:
         elif provider == DATA_PROVIDER_CAPQHT:
             if any_capqht_source_enabled(self):
                 ws_urls.append(CAPQHT_WS_ALL_URL)
+        elif provider == DATA_PROVIDER_EQSC:
+            if any_eqsc_source_enabled(self):
+                ws_urls.append(EQSC_WS_URL)
         # Wolfx / P2PQuake / PancakesAPI（辅助源；受 aux://master 门控）
         if aux_sources_enabled(self.enabled_sources):
             if wolfx_master_enabled(self.enabled_sources):
@@ -482,9 +489,6 @@ class Config:
             if self.enabled_sources.get(PANCAKES_WS_ALL_URL, False):
                 if PANCAKES_WS_ALL_URL not in ws_urls:
                     ws_urls.append(PANCAKES_WS_ALL_URL)
-            if self.enabled_sources.get(EQSC_WS_URL, False):
-                if EQSC_WS_URL not in ws_urls:
-                    ws_urls.append(EQSC_WS_URL)
         # Nowquake（独立全局源，不受辅助总开关影响）
         if self.enabled_sources.get(NOWQUAKE_CENCINT_WSS_URL, False):
             if NOWQUAKE_CENCINT_WSS_URL not in ws_urls:
@@ -597,7 +601,7 @@ class Config:
         """获取机构名称"""
         organization_name_mapping = {
             "custom": "自定义数据源",
-            "whews": "WeJet",
+            "whews": "Whews",
             "whews_cea": "中国地震预警网",
             "weatheralarm": "气象预警",
             "cenc": "中国地震台网中心自动测定/正式测定",

@@ -131,7 +131,7 @@ def build(win) -> None:
     _set_widget_style(data_source_label, STYLE_SECTION_TITLE)
     layout.addWidget(data_source_label)
     for name in [
-        "WeJet无界科技",
+        "Whews无界科技",
         "Jian Project",
         "Wolfx Open API",
         "P2PQuake 地震情報",
@@ -204,7 +204,7 @@ def build(win) -> None:
     github_label = QLabel("项目地址")
     _set_widget_style(github_label, STYLE_SECTION_TITLE)
     layout.addWidget(github_label)
-    github_url = "https://github.com/Jian11323/Rolling-Subtitle"
+    github_url = "https://github.com/Jian-Project-Center/Rolling-Subtitle"
     github_link = QLabel(f'<a href="{github_url}">{github_url}</a>')
     _set_widget_style(github_link, body_style)
     github_link.setOpenExternalLinks(True)

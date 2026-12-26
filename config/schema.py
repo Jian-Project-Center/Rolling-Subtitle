@@ -186,7 +186,7 @@ class MessageConfig:
     ali_all_parse_cq_eew: bool = True       # 解析 重庆市地震局预警
     ali_all_parse_jma_tsunami: bool = True  # 解析 JMA 海啸信息
     ali_all_parse_jma_special_eq: bool = True  # 解析南海海槽/北海道三陆情报
-    # EQSC（equake.top）全局辅助源：勾选则解析对应类型
+    # EQSC（equake.top）主数据源：勾选则解析对应类型
     eqsc_parse_jma_eew: bool = True
     eqsc_parse_cea: bool = True
     eqsc_parse_cea_pr: bool = True
@@ -224,11 +224,11 @@ class MessageConfig:
     alert_flash_interval_ms: int = 400  # 红色背景闪烁间隔
     # 无界科技（WHEWS）子源解析开关
     whews_parse_jma_eew: bool = True
-    whews_parse_jma: bool = True  # WeJet /ws/jma 地震情报（与紧急地震速报分开）
+    whews_parse_jma: bool = True  # Whews /ws/jma 地震情报（与紧急地震速报分开）
     whews_parse_cwa_eew: bool = True
     whews_parse_sa_eew: bool = True
-    whews_parse_cea: bool = True  # WeJet CEA 国家级预警（经 /ws/all）
-    whews_parse_cea_pr: bool = True  # WeJet CEA 省级预警（经 /ws/all）
+    whews_parse_cea: bool = True  # Whews CEA 国家级预警（经 /ws/all）
+    whews_parse_cea_pr: bool = True  # Whews CEA 省级预警（经 /ws/all）
     whews_parse_cenc: bool = True
     whews_parse_cwa: bool = True
     whews_parse_hko: bool = True
@@ -283,10 +283,7 @@ class MessageConfig:
     jian_parse_early_est: bool = True
     jian_parse_weather: bool = True
     jian_parse_nmefc_tsunami: bool = True
-    jian_parse_cwa_tsunami: bool = True
     jian_parse_jma_tsunami: bool = True
-    jian_parse_jma_volcano: bool = True
-    jian_parse_usgs_tsunami: bool = True
     jian_parse_cenc: bool = True
     jian_parse_ningxia: bool = True
     jian_parse_yunnan: bool = True
@@ -296,18 +293,9 @@ class MessageConfig:
     jian_parse_jma: bool = True  # Jian /jma 地震情报（与 jma-eew 分开）
     jian_parse_hko: bool = True
     jian_parse_kma: bool = True
-    jian_parse_tmd: bool = True
-    jian_parse_mmd: bool = True
-    jian_parse_bmkg: bool = True
-    jian_parse_geonet: bool = True
     jian_parse_usgs: bool = True
     jian_parse_emsc: bool = True
     jian_parse_gfz: bool = True
-    jian_parse_bcsf: bool = True
-    jian_parse_ingv: bool = True
-    jian_parse_usp: bool = True
-    jian_parse_afad: bool = True
-    jian_parse_ga: bool = True
     # CAPQHT 子源解析开关
     capqht_parse_cea: bool = True
     capqht_parse_cea_pr: bool = True
@@ -541,22 +529,26 @@ class WebSocketConfig:
     connection_timeout: int = 10
     # 启动时相邻两路 WebSocket 建连任务之间的间隔（秒），0 表示不间隔（与旧版同时发起）
     startup_stagger_seconds: float = 1.5
-    # 历史字段：WeJet 已无需鉴权，保留以免旧配置报错
+    # 历史字段：Whews 已无需鉴权，保留以免旧配置报错
     whews_token: str = ""
     # CEA App 凭证（历史字段保留兼容；公开版已不再二次鉴权）
     whews_cea_app_id: str = ""
     whews_cea_app_secret: str = ""
-    # EQSC 登录密钥（https://equake.top/auth）；软件内自动换取 Refresh/Access Token
+    # EQSC：equake.top/auth 临时密钥（约 5 分钟、一次性）；换票成功后勿再依赖
     eqsc_login_token: str = ""
+    # EQSC 长期 RefreshToken（约 180 天）；换票成功后本地持久化，建连用它换 AccessToken
+    eqsc_refresh_token: str = ""
+    # EQSC 长期 Token 过期时刻（Unix 秒）；0 表示未知
+    eqsc_refresh_expire_at: float = 0.0
     # Jian Project：邮件 lk_ 仅用于一次性换票（约 5 分钟、用后作废）；勿长期依赖
     jian_login_token: str = ""
     # Jian 长期 Token（rt_…，约 180 天）；换票成功后本地持久化，建连用它换 at_
     jian_refresh_token: str = ""
     # 长期 Token 过期时刻（Unix 秒）；0 表示未知（仍尝试使用直至服务端拒绝）
     jian_refresh_expire_at: float = 0.0
-    # WeJet：配置键固定写主服务器；实际连接由 whews_endpoint_mode 决定
+    # Whews：配置键固定写主服务器；实际连接由 whews_endpoint_mode 决定
     whews_host: str = WHEWS_HOST_PRIMARY
-    # WeJet 服务器选择：auto / primary / backup
+    # Whews 服务器选择：auto / primary / backup
     whews_endpoint_mode: str = WHEWS_ENDPOINT_MODE_AUTO
     # Jian API：auto / primary / backup
     jian_endpoint_mode: str = JIAN_ENDPOINT_MODE_AUTO

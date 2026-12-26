@@ -19,14 +19,19 @@ class SettingsAuthMixin:
 
 
     def _on_eqsc_auth_test_clicked(self):
-        """测试 EQSC 登录密钥：换取 AccessToken。"""
+        """测试 EQSC：用临时密钥换长期 Token，或验证已保存的 RefreshToken。"""
         from gui.qt_light_theme import show_warning
 
         login_token = ""
         if hasattr(self, "eqsc_login_token_entry"):
             login_token = self.eqsc_login_token_entry.text().strip()
-        if not login_token:
-            show_warning(self, "提示", "请先填写 EQSC 登录密钥（在 equake.top/auth 申请）。")
+        persisted_rt = (getattr(self.config.ws_config, "eqsc_refresh_token", "") or "").strip()
+        if not login_token and not persisted_rt:
+            show_warning(
+                self,
+                "提示",
+                "请先粘贴 equake.top/auth 邮件中的临时密钥（约 5 分钟、仅一次有效）。",
+            )
             return
         if getattr(self, "_eqsc_auth_testing", False):
             return
@@ -34,51 +39,118 @@ class SettingsAuthMixin:
         self._eqsc_auth_testing = True
         if hasattr(self, "eqsc_auth_btn"):
             self.eqsc_auth_btn.setEnabled(False)
+        if hasattr(self, "eqsc_clear_token_btn"):
+            self.eqsc_clear_token_btn.setEnabled(False)
         if hasattr(self, "eqsc_auth_status_label"):
-            self.eqsc_auth_status_label.setText("正在换取 AccessToken…")
+            self.eqsc_auth_status_label.setText("正在换取 / 验证长期 Token…")
             self._auth_set_widget_style(
                 self.eqsc_auth_status_label, "color: #666666; font-size: 14px;"
             )
 
         from utils.eqsc_credentials import test_eqsc_auth
 
+        expire_at = float(getattr(self.config.ws_config, "eqsc_refresh_expire_at", 0) or 0)
+
         def _worker():
             try:
-                ok, message = test_eqsc_auth(login_token)
+                ok, message, refresh, exp = test_eqsc_auth(
+                    login_token,
+                    persisted_refresh=persisted_rt,
+                    persisted_refresh_expire_at=expire_at,
+                )
             except Exception as e:
-                ok, message = False, f"鉴权异常: {e}"
-            self.eqsc_auth_test_finished.emit(bool(ok), str(message or ""), login_token)
+                ok, message, refresh, exp = False, f"鉴权异常: {e}", "", 0.0
+            self.eqsc_auth_test_finished.emit(
+                bool(ok), str(message or ""), str(refresh or ""), float(exp or 0)
+            )
 
         threading.Thread(target=_worker, daemon=True, name="EqscAuthTest").start()
 
-    def _on_eqsc_auth_test_finished(self, ok: bool, message: str, login_token: str):
-        """EQSC 鉴权完成后更新 UI；成功则写入登录密钥。"""
+    def _on_eqsc_auth_test_finished(
+        self, ok: bool, message: str, refresh_token: str, refresh_expire_at: float
+    ):
+        """EQSC 鉴权完成后：持久化 RefreshToken，清空已用过的临时密钥。"""
         from gui.qt_light_theme import show_info, show_warning
 
         self._eqsc_auth_testing = False
         if hasattr(self, "eqsc_auth_btn"):
             self.eqsc_auth_btn.setEnabled(True)
+        if hasattr(self, "eqsc_clear_token_btn"):
+            self.eqsc_clear_token_btn.setEnabled(True)
         if ok:
-            self.config.ws_config.eqsc_login_token = login_token
-            self._mark_settings_dirty()
-            status = message or "鉴权成功，已换取 AccessToken。"
+            rt = (refresh_token or "").strip()
+            if rt:
+                self.config.ws_config.eqsc_refresh_token = rt
+                self.config.ws_config.eqsc_refresh_expire_at = float(
+                    refresh_expire_at or 0
+                )
+            # 临时密钥用后作废，勿再持久化
+            self.config.ws_config.eqsc_login_token = ""
+            if hasattr(self, "eqsc_login_token_entry"):
+                self.eqsc_login_token_entry.blockSignals(True)
+                self.eqsc_login_token_entry.clear()
+                self.eqsc_login_token_entry.blockSignals(False)
+            try:
+                self.config.save_config()
+            except Exception:
+                self._mark_settings_dirty()
+            status = message or "鉴权成功，已保存长期 Token。"
             if hasattr(self, "eqsc_auth_status_label"):
                 self.eqsc_auth_status_label.setText(status)
                 self._auth_set_widget_style(
                     self.eqsc_auth_status_label, "color: #2E7D32; font-size: 14px;"
                 )
             show_info(self, "鉴权成功", status)
+            # 立刻热重载，强制 EQSC 用新 RefreshToken 重新鉴权
+            self._request_eqsc_connection_reload()
         else:
             if hasattr(self, "eqsc_auth_status_label"):
                 self.eqsc_auth_status_label.setText(message or "鉴权失败")
                 self._auth_set_widget_style(
                     self.eqsc_auth_status_label, "color: #C62828; font-size: 14px;"
                 )
-            show_warning(self, "鉴权失败", message or "鉴权失败，请检查登录密钥。")
+            show_warning(self, "鉴权失败", message or "鉴权失败，请检查临时密钥。")
         self._refresh_eqsc_auth_status_label(force=False)
 
+    def _on_eqsc_clear_tokens_clicked(self):
+        """清除本地保存的 EQSC 长期 Token 与临时密钥。"""
+        from gui.qt_light_theme import show_info
+
+        self.config.ws_config.eqsc_login_token = ""
+        self.config.ws_config.eqsc_refresh_token = ""
+        self.config.ws_config.eqsc_refresh_expire_at = 0.0
+        if hasattr(self, "eqsc_login_token_entry"):
+            self.eqsc_login_token_entry.clear()
+        try:
+            from utils.eqsc_credentials import invalidate_eqsc_token_cache
+
+            invalidate_eqsc_token_cache()
+        except Exception:
+            pass
+        try:
+            self.config.save_config()
+        except Exception:
+            self._mark_settings_dirty()
+        self._refresh_eqsc_auth_status_label(force=True)
+        self._request_eqsc_connection_reload()
+        show_info(
+            self,
+            "已清除",
+            "已清除本地 EQSC 长期 Token，请重新用 equake.top/auth 临时密钥换票。",
+        )
+
+    def _request_eqsc_connection_reload(self) -> None:
+        """鉴权保存/清除后通知主窗热重载 WebSocket（含 EQSC 强制重连）。"""
+        parent = self.parent()
+        reload_fn = getattr(parent, "_hot_reload_data_sources", None) if parent else None
+        if callable(reload_fn):
+            try:
+                reload_fn()
+            except Exception:
+                pass
+
     def _eqsc_login_token_text(self) -> str:
-        """读取设置页当前填写的 EQSC 登录密钥。"""
+        """读取设置页当前填写的 EQSC 临时密钥。"""
         if hasattr(self, "eqsc_login_token_entry") and self.eqsc_login_token_entry is not None:
             return (self.eqsc_login_token_entry.text() or "").strip()
         return (getattr(self.config.ws_config, "eqsc_login_token", "") or "").strip()
@@ -87,24 +159,25 @@ class SettingsAuthMixin:
         """设置 EQSC 鉴权状态行文案（始终非空）。"""
         if not hasattr(self, "eqsc_auth_status_label") or self.eqsc_auth_status_label is None:
             return
-        msg = (text or "").strip() or "请输入登录密钥"
+        msg = (text or "").strip() or "请输入临时密钥"
         self.eqsc_auth_status_label.setText(msg)
         self._auth_set_widget_style(
             self.eqsc_auth_status_label, f"color: {color}; font-size: 14px;"
         )
 
     def _refresh_eqsc_auth_status_label(self, force: bool = False) -> None:
-        """刷新 EQSC 登录密钥下方状态行（测试中 / 主连接鉴权 / 是否已填写）。"""
+        """刷新 EQSC 密钥下方状态行（测试中 / 已保存长期 Token / 主连接鉴权）。"""
         if not hasattr(self, "eqsc_auth_status_label") or self.eqsc_auth_status_label is None:
             return
         if getattr(self, "_eqsc_auth_testing", False) and not force:
-            self._set_eqsc_auth_status_text("正在换取 AccessToken…", "#666666")
+            self._set_eqsc_auth_status_text("正在换取 / 验证长期 Token…", "#666666")
             return
 
+        from utils.eqsc_credentials import format_eqsc_refresh_expire
+
+        rt = (getattr(self.config.ws_config, "eqsc_refresh_token", "") or "").strip()
+        exp = float(getattr(self.config.ws_config, "eqsc_refresh_expire_at", 0) or 0)
         key = self._eqsc_login_token_text()
-        if not key:
-            self._set_eqsc_auth_status_text("请输入登录密钥", "#888888")
-            return
 
         parent = self.parent()
         getter = getattr(parent, "get_eqsc_auth_status", None) if parent is not None else None
@@ -119,39 +192,39 @@ class SettingsAuthMixin:
                 state, message = "none", ""
         state = str(state or "none").strip().lower()
         message = str(message or "").strip()
-        current = (self.eqsc_auth_status_label.text() or "").strip()
 
-        if state == "ok":
-            text = message or "鉴权成功，已换取 AccessToken。"
-            if force or current.startswith("正在换取") or not current or current in (
-                "请输入登录密钥",
-                "已填写，点击「连接」进行鉴权",
-                "已保存登录密钥，点击「连接」可重新验证",
-            ) or "鉴权成功" in current:
-                self._set_eqsc_auth_status_text(text, "#2E7D32")
-            return
         if state == "pending":
             self._set_eqsc_auth_status_text(message or "正在换取 AccessToken…", "#666666")
             return
-        if state == "failed":
-            if force or current.startswith("正在换取") or "鉴权失败" in current or current in (
-                "请输入登录密钥",
-                "已填写，点击「连接」进行鉴权",
-                "已保存登录密钥，点击「连接」可重新验证",
-                "",
-            ):
-                self._set_eqsc_auth_status_text(message or "鉴权失败", "#C62828")
+        if state == "failed" and (force or not rt or key):
+            self._set_eqsc_auth_status_text(message or "鉴权失败", "#C62828")
+            return
+        if state == "ok":
+            self._set_eqsc_auth_status_text(
+                message or "鉴权成功，WebSocket 已就绪。", "#2E7D32"
+            )
             return
 
-        if current and current not in ("请输入登录密钥",) and (
-            "鉴权成功" in current or "鉴权失败" in current or current.startswith("正在换取")
-        ):
+        if rt:
+            date_s = format_eqsc_refresh_expire(exp)
+            if date_s:
+                self._set_eqsc_auth_status_text(
+                    f"已保存长期 Token（约有效至 {date_s}）；到期前无需再收邮件",
+                    "#2E7D32",
+                )
+            else:
+                self._set_eqsc_auth_status_text(
+                    "已保存长期 Token（约 180 天）；可点「连接」验证",
+                    "#2E7D32",
+                )
             return
-        saved = (getattr(self.config.ws_config, "eqsc_login_token", "") or "").strip()
-        if saved and saved == key:
-            self._set_eqsc_auth_status_text("已保存登录密钥，点击「连接」可重新验证", "#2E7D32")
+        if not key:
+            self._set_eqsc_auth_status_text(
+                "请粘贴 equake.top/auth 临时密钥后点「连接」",
+                "#888888",
+            )
             return
-        self._set_eqsc_auth_status_text("已填写，点击「连接」进行鉴权", "#666666")
+        self._set_eqsc_auth_status_text("已填写，点击「连接」换取长期 Token", "#666666")
 
     def _sync_eqsc_auth_status_label(self, force: bool = False) -> None:
         """兼容调用：转交到 EQSC 状态刷新。"""

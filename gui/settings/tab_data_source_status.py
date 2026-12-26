@@ -211,8 +211,8 @@ def _compact_source_label(win, url: str, source_name: str) -> str:
                 getattr(win.config.ws_config, "whews_endpoint_mode", "auto")
             )
         if host == WHEWS_HOST_BACKUP or WHEWS_HOST_BACKUP in low:
-            return "WeJet API -Backup"
-        return "WeJet API -Primary"
+            return "Whews API -Backup"
+        return "Whews API -Primary"
     return source_name or url
 
 

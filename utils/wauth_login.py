@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-WeJet WAuth 统一登录（OAuth2 Authorization Code + PKCE）。
+Whews WAuth 统一登录（OAuth2 Authorization Code + PKCE）。
 
 流程：
 1. 本机临时监听 127.0.0.1:18765/callback
 2. 浏览器打开授权页
-3. 用授权码换取 token；响应中的 api_token（wat_…）用于 WeJet 数据源鉴权
+3. 用授权码换取 token；响应中的 api_token（wat_…）用于 Whews 数据源鉴权
 """
 
 from __future__ import annotations
@@ -129,7 +129,7 @@ def _make_handler() -> type:
                 self.send_response(400)
             else:
                 server.auth_code = code
-                body = _html_page("登录成功", "WeJet 统一登录已完成，请返回设置窗口。")
+                body = _html_page("登录成功", "Whews 统一登录已完成，请返回设置窗口。")
                 self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
@@ -294,7 +294,7 @@ def login_with_browser(
             return WAuthLoginResult(
                 False,
                 "等待授权超时。请确认浏览器最终跳转到本地回调页"
-                f"（{WAUTH_REDIRECT_URI}），而不是仅停留在 WeJet 个人中心。",
+                f"（{WAUTH_REDIRECT_URI}），而不是仅停留在 Whews 个人中心。",
             )
 
         if server.auth_error:
@@ -308,7 +308,7 @@ def login_with_browser(
         api_token = str(token_payload.get("api_token") or "").strip()
         access_token = str(token_payload.get("access_token") or "").strip()
         if not api_token:
-            return WAuthLoginResult(False, "令牌响应中缺少 api_token，请检查应用权限或联系 WeJet")
+            return WAuthLoginResult(False, "令牌响应中缺少 api_token，请检查应用权限或联系 Whews")
 
         info = _fetch_userinfo(access_token)
         username = str(

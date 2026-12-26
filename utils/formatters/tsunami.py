@@ -3,6 +3,7 @@
 """海啸等级色 / 气象预警色 / 海外海啸附加文案。"""
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Optional
 
 from utils.logger import get_logger

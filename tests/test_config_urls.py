@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Jian / WeJet 主机与 URL 规范化。"""
+"""Jian / Whews 主机与 URL 规范化。"""
 
 from __future__ import annotations
 

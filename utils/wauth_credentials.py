@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-WeJet WAuth 应用凭证辅助。
+Whews WAuth 应用凭证辅助。
 
 AppID / AppSecret 以异或混淆后的密文写入源码，运行时再还原，降低明文被直接搜出的风险。
 """

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""设置页：数据源勾选 / HTTP 行 / WeJet 登录等动作。"""
+"""设置页：数据源勾选 / HTTP 行 / Whews 登录等动作。"""
 from __future__ import annotations
 
 from typing import Any, List, Optional, Tuple
@@ -22,7 +22,6 @@ from config import (
     WOLFX_CWA_EEW_URL,
     WOLFX_CENC_EQLIST_URL,
     WOLFX_JMA_EQLIST_URL,
-    EQSC_WS_URL,
     P2PQUAKE_WSS_URL,
     P2PQUAKE_HTTP_SOURCE_KEYS,
     PANCAKES_WS_ALL_URL,

@@ -31,7 +31,7 @@ _whews_active_host = WHEWS_HOST_PRIMARY
 _whews_fail_streak = 0
 
 def normalize_whews_endpoint_mode(value: Any) -> str:
-    """规范化 WeJet 服务器选择：auto / primary / backup。"""
+    """规范化 Whews 服务器选择：auto / primary / backup。"""
     v = str(value or "").strip().lower()
     if v in ("primary", "main", "master"):
         return WHEWS_ENDPOINT_MODE_PRIMARY
@@ -40,7 +40,7 @@ def normalize_whews_endpoint_mode(value: Any) -> str:
     return WHEWS_ENDPOINT_MODE_AUTO
 
 def whews_active_host(mode: Any = None) -> str:
-    """按模式返回当前应连的 WeJet 主机。"""
+    """按模式返回当前应连的 Whews 主机。"""
     global _whews_active_host
     m = normalize_whews_endpoint_mode(mode)
     if m == WHEWS_ENDPOINT_MODE_PRIMARY:
@@ -50,7 +50,7 @@ def whews_active_host(mode: Any = None) -> str:
     return _whews_active_host if _whews_active_host in WHEWS_HOSTS else WHEWS_HOST_PRIMARY
 
 def set_whews_endpoint_mode(mode: Any) -> None:
-    """应用设置中的 WeJet 入口模式（热切换时调用）。
+    """应用设置中的 Whews 入口模式（热切换时调用）。
 
     auto 不重置失败计数与当前主机，避免每次重连把自动切换计数清零。
     """
@@ -85,7 +85,7 @@ def note_whews_connect_result(ok: bool, mode: Any = None) -> None:
     )
 
 def rewrite_whews_api_url(url: str, host: Any = None) -> str:
-    """把已知 WeJet 主机改写成目标主机。"""
+    """把已知 Whews 主机改写成目标主机。"""
     u = (url or "").strip()
     if not u:
         return u
@@ -103,10 +103,13 @@ DATA_PROVIDER_JIAN = "jian"
 
 DATA_PROVIDER_CAPQHT = "capqht"
 
+DATA_PROVIDER_EQSC = "eqsc"
+
 DATA_PROVIDERS = (
     DATA_PROVIDER_WHEWS,
     DATA_PROVIDER_JIAN,
     DATA_PROVIDER_CAPQHT,
+    DATA_PROVIDER_EQSC,
 )
 
 WHEWS_MASTER_KEY = "whews://all"  # 稳定持久化键（勿用带 token 的完整 URL）
@@ -160,7 +163,7 @@ def is_whews_dedicated_endpoint(url: str) -> bool:
     return path.endswith("/ws/cenc")
 
 def is_whews_cea_endpoint(url: str) -> bool:
-    """是否为 WeJet CEA 专用端点（/ws/cea、/ws/cea-pr、/ws/cea_all）。"""
+    """是否为 Whews CEA 专用端点（/ws/cea、/ws/cea-pr、/ws/cea_all）。"""
     path = _whews_url_path(url)
     if not is_whews_url(path):
         return False
@@ -221,9 +224,9 @@ WOLFX_VIRTUAL_SOURCE_KEYS: Tuple[str, ...] = (
     WOLFX_JMA_EQLIST_URL,
 )
 
-WOLFX_MASTER_KEY = "wolfx://master"  # Wolfx 总开关逻辑键（全局辅助源，参考 EQSC）
+WOLFX_MASTER_KEY = "wolfx://master"  # Wolfx 总开关逻辑键（全局辅助源）
 
-AUX_SOURCES_MASTER_KEY = "aux://master"  # 辅助数据源总开关（Wolfx / EQSC / P2PQuake / PancakesAPI）
+AUX_SOURCES_MASTER_KEY = "aux://master"  # 辅助数据源总开关（Wolfx / P2PQuake / PancakesAPI）
 
 NOWQUAKE_CENCINT_WSS_URL = "wss://api-cencint-public.nowquake.cn/v2/websocket"  # Nowquake CENC 烈度速报 V2
 
@@ -236,6 +239,29 @@ PANCAKES_WS_ALL_URL = f"{PANCAKES_WS_BASE}/api/v1/alert/ws/all"
 PANCAKES_WS_ALL_URL_LEGACY = f"{PANCAKES_WS_BASE}/ws/all"
 
 EQSC_WS_URL = "wss://equake.top/v1"
+
+# EQSC 解析开关（与 adapters.eqsc_adapter.EQSC_PARSE_FLAG 值对齐）
+EQSC_PARSE_FLAGS: Tuple[str, ...] = (
+    "eqsc_parse_jma_eew",
+    "eqsc_parse_cea",
+    "eqsc_parse_cea_pr",
+    "eqsc_parse_cwa_eew",
+    "eqsc_parse_jma_report",
+    "eqsc_parse_jma_tsunami",
+    "eqsc_parse_cenc",
+    "eqsc_parse_cenc_ir",
+    "eqsc_parse_cwa",
+    "eqsc_parse_hko",
+    "eqsc_parse_usgs",
+    "eqsc_parse_emsc",
+    "eqsc_parse_typhoon",
+    "eqsc_parse_volcano",
+)
+
+def is_eqsc_url(url: str) -> bool:
+    """是否为 EQSC（equake.top）地址。"""
+    low = (url or "").lower()
+    return "equake.top" in low
 
 JIAN_API_HOST_PRIMARY = "api.sismotide.top"
 
@@ -361,13 +387,10 @@ JIAN_SUB_SOURCE_SPECS: List[Tuple[str, str]] = [
     ("sa", "美国 ShakeAlert 地震预警"),
     ("kma-eew", "韩国气象厅地震预警"),
     ("early-est", "INGV Early-est 快速定位"),
-    # 灾害预警
+    # 灾害预警（公开面仍保留）
     ("weather", "中国气象局气象预警"),
     ("nmefc-tsunami", "自然资源部海啸预警"),
-    ("cwa-tsunami", "台湾中央气象署海啸资讯"),
     ("jma-tsunami", "日本气象厅津波警报"),
-    ("jma-volcano", "日本气象厅火山情报"),
-    ("usgs-tsunami", "NOAA/USGS 海啸预警"),
     # 国内速报
     ("cenc", "CENC 中国地震台网中心"),
     ("ningxia", "宁夏地震局"),
@@ -378,19 +401,10 @@ JIAN_SUB_SOURCE_SPECS: List[Tuple[str, str]] = [
     ("jma", "日本气象厅地震情报"),
     ("hko", "HKO 香港天文台"),
     ("kma", "KMA 韩国气象厅速报"),
-    # 国际速报
-    ("tmd", "TMD 泰国气象局"),
-    ("mmd", "MMD 马来西亚气象局"),
-    ("bmkg", "BMKG 印尼气象气候地球物理局"),
-    ("geonet", "GeoNet 新西兰地质灾害监测网"),
+    # 国际速报（公开 /all 仍保留）
     ("usgs", "USGS 美国地质调查局"),
     ("emsc", "EMSC 欧洲地中海地震中心"),
     ("gfz", "GFZ 德国地学研究中心"),
-    ("bcsf", "BCSF 法国中央地震局"),
-    ("ingv", "INGV 意大利国家地球物理与火山学研究所"),
-    ("usp", "USP 巴西圣保罗大学"),
-    ("afad", "AFAD 土耳其灾害应急管理局"),
-    ("ga", "GA 澳大利亚地质局"),
 ]
 
 _JIAN_SHORT_TO_INTERNAL_SPECIAL: Dict[str, str] = {
@@ -399,10 +413,7 @@ _JIAN_SHORT_TO_INTERNAL_SPECIAL: Dict[str, str] = {
     "jma": "jma_eq",
     "weather": "weatheralarm",
     "nmefc-tsunami": "tsunami",
-    "cwa-tsunami": "cwa_tsunami",
     "jma-tsunami": "jma_tsunami",
-    "usgs-tsunami": "usgs_tsunami",
-    "jma-volcano": "jma_volcano",
 }
 
 def jian_logical_key(short: str) -> str:
@@ -435,10 +446,7 @@ JIAN_HAZARD_INTERNALS = frozenset(
     {
         "weatheralarm",
         "tsunami",
-        "cwa_tsunami",
         "jma_tsunami",
-        "usgs_tsunami",
-        "jma_volcano",
     }
 )
 

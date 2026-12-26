@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
     QSystemTrayIcon, QAction,
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QPoint, QEvent
-from PyQt5.QtGui import QResizeEvent, QMoveEvent
+from PyQt5.QtGui import QResizeEvent, QMoveEvent, QMouseEvent
 from typing import Dict, Any, Optional, Union, List, Tuple, Set
 
 # 添加项目根目录到路径

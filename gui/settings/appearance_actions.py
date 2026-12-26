@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any, Optional, Tuple
 
-from PyQt5.QtWidgets import QFileDialog
+from PyQt5.QtWidgets import QFileDialog, QMessageBox
 from PyQt5.QtGui import QColor
 
 from utils.logger import get_logger
@@ -14,10 +14,12 @@ from utils.performance_presets import (
     PERFORMANCE_MODE_EXTREME,
     PERFORMANCE_MODE_HIGH,
     PERFORMANCE_MODE_MEDIUM,
+    PERFORMANCE_MODE_LABELS,
     PERFORMANCE_MODES,
 )
 from gui.qt_light_theme import show_info, show_warning, show_critical
 from gui.image_crop_dialog import ImageCropDialog
+from gui.settings.ui_chrome import _set_widget_style
 
 logger = get_logger()
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from PyQt5.QtCore import Qt, QTimer, QThread
-from PyQt5.QtGui import QColor, QPixmap, QImage, QSurfaceFormat
+from PyQt5.QtGui import QColor, QPixmap, QImage, QSurfaceFormat, QFont, QFontMetrics
 from PyQt5.QtWidgets import QApplication
 
 from utils.logger import get_logger
@@ -185,7 +185,7 @@ def set_alert_flashing(widget, enabled: bool, color: str = '#FF0000', interval_m
         interval_ms: 闪烁间隔（毫秒）
     """
     try:
-        if enabled and getattr(self, "_lead_badge_enabled", False):
+        if enabled and getattr(widget, "_lead_badge_enabled", False):
             widget.set_lead_earthquake_badge_flashing(False)
         widget._alert_flash_enabled = bool(enabled)
         if not widget._alert_flash_enabled:
@@ -242,7 +242,7 @@ def apply_config_changes(widget):
                 widget._render_font = widget._resolve_render_font_for_text(widget.current_text)
                 widget._cached_text_width = QFontMetrics(widget._render_font).horizontalAdvance(widget.current_text)
         # 仅 OpenGL 控件有 format/setFormat，ScrollingTextCPU 跳过
-        if hasattr(self, 'setFormat') and callable(getattr(self, 'format', None)):
+        if hasattr(widget, 'setFormat') and callable(getattr(widget, 'format', None)):
             try:
                 fmt = widget.format()
                 new_vsync = 1 if widget.config.gui_config.vsync_enabled else 0
@@ -383,7 +383,7 @@ def _put_pixmap_in_image_cache(widget, cache_key: str, pixmap: QPixmap):
     """主线程写入图片缓存并按条数淘汰最旧项。"""
     with widget._image_cache_lock:
         widget._image_cache[cache_key] = pixmap
-        max_img = int(getattr(self, "_image_cache_max", 24) or 24)
+        max_img = int(getattr(widget, "_image_cache_max", 24) or 24)
         while len(widget._image_cache) > max_img:
             oldest_key = next(iter(widget._image_cache))
             del widget._image_cache[oldest_key]

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""WebSocket 建连附属：P2P 首拉、EQSC/WeJet/CAPQHT 鉴权与专用线引导。"""
+"""WebSocket 建连附属：P2P 首拉、EQSC/Whews/CAPQHT 鉴权与专用线引导。"""
 from __future__ import annotations
 
 import asyncio
 import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 import websockets
@@ -38,6 +38,44 @@ from data_sources.ws_helpers import (
 )
 
 logger = get_logger()
+
+# 换票 / WebSocket 鉴权失败后的冷却，避免 1008 后每 2s 狂重连
+_EQSC_AUTH_FAIL_COOLDOWN_SEC = 120.0
+
+
+def eqsc_cred_fingerprint(ws_cfg: Any = None) -> Tuple[str, str, float]:
+    """EQSC 凭证指纹：临时密钥 + RefreshToken + 过期时间。"""
+    cfg = ws_cfg if ws_cfg is not None else Config().ws_config
+    return (
+        (getattr(cfg, "eqsc_login_token", "") or "").strip(),
+        (getattr(cfg, "eqsc_refresh_token", "") or "").strip(),
+        float(getattr(cfg, "eqsc_refresh_expire_at", 0) or 0),
+    )
+
+
+def set_eqsc_auth_block(mgr, url: str, msg: str = "") -> None:
+    """记录 EQSC 鉴权失败冷却（凭证不变则暂缓重连）。"""
+    block = getattr(mgr, "_eqsc_auth_block", None)
+    if block is None:
+        mgr._eqsc_auth_block = {}
+        block = mgr._eqsc_auth_block
+    block[url] = {
+        "until": time.time() + _EQSC_AUTH_FAIL_COOLDOWN_SEC,
+        "fp": eqsc_cred_fingerprint(),
+        "msg": (msg or "").strip(),
+    }
+
+
+def clear_eqsc_auth_block(mgr, url: str = "") -> None:
+    """清除 EQSC 鉴权冷却；url 为空则清空全部。"""
+    block = getattr(mgr, "_eqsc_auth_block", None)
+    if not block:
+        return
+    if url:
+        block.pop(url, None)
+    else:
+        block.clear()
+
 
 def classify_startup_group(mgr, url: str) -> str:
     """
@@ -168,19 +206,68 @@ async def maybe_send_eqsc_auth(mgr, websocket: Any, url: str, source_name: str) 
             get_eqsc_access_token,
             build_eqsc_scopes,
             build_respond_authentication_message,
+            peek_eqsc_refresh_bundle,
         )
+
         cfg = Config()
-        login = (getattr(cfg.ws_config, "eqsc_login_token", "") or "").strip()
-        if not login:
-            mgr._eqsc_auth_status[url] = ("failed", "未填写登录密钥")
-            logger.warning(f"[{source_name}] EQSC 登录密钥为空，无法鉴权")
+        ws_cfg = cfg.ws_config
+        login = (getattr(ws_cfg, "eqsc_login_token", "") or "").strip()
+        refresh = (getattr(ws_cfg, "eqsc_refresh_token", "") or "").strip()
+        refresh_exp = float(getattr(ws_cfg, "eqsc_refresh_expire_at", 0) or 0)
+        if not login and not refresh:
+            fail_msg = "未填写登录密钥或长期 Token"
+            mgr._eqsc_auth_status[url] = ("failed", fail_msg)
+            logger.warning(f"[{source_name}] EQSC 凭证为空，无法鉴权")
+            set_eqsc_auth_block(mgr, url, fail_msg)
+            try:
+                await websocket.close(code=1008, reason="eqsc credentials empty")
+            except Exception:
+                pass
             return
         mgr._eqsc_auth_status[url] = ("pending", "正在换取 AccessToken…")
-        ok, token, msg = await asyncio.to_thread(get_eqsc_access_token, login)
+        ok, token, msg = await asyncio.to_thread(
+            get_eqsc_access_token,
+            login,
+            persisted_refresh=refresh,
+            persisted_refresh_expire_at=refresh_exp,
+        )
         if not ok or not token:
-            mgr._eqsc_auth_status[url] = ("failed", msg or "换取 AccessToken 失败")
-            logger.error(f"[{source_name}] EQSC 换取 AccessToken 失败: {msg}")
+            fail_msg = msg or "换取 AccessToken 失败"
+            mgr._eqsc_auth_status[url] = ("failed", fail_msg)
+            logger.error(f"[{source_name}] EQSC 换取 AccessToken 失败: {fail_msg}")
+            # 一次性临时密钥已作废：清掉避免反复 createRefreshToken
+            low = fail_msg.lower()
+            if login and ("invalid key" in low or "无效或已用过" in fail_msg):
+                ws_cfg.eqsc_login_token = ""
+                try:
+                    cfg.save_config()
+                except Exception:
+                    pass
+            set_eqsc_auth_block(mgr, url, fail_msg)
+            try:
+                await websocket.close(code=1008, reason="eqsc access token failed")
+            except Exception:
+                pass
             return
+        # 换票成功后持久化 RefreshToken，并清空已用过的临时密钥
+        new_rt, new_exp = peek_eqsc_refresh_bundle(refresh or login)
+        if not new_rt:
+            new_rt, new_exp = peek_eqsc_refresh_bundle()
+        if new_rt:
+            changed = (
+                new_rt != refresh
+                or float(new_exp or 0) != refresh_exp
+                or bool(login)
+            )
+            ws_cfg.eqsc_refresh_token = new_rt
+            ws_cfg.eqsc_refresh_expire_at = float(new_exp or 0)
+            ws_cfg.eqsc_login_token = ""
+            if changed:
+                try:
+                    cfg.save_config()
+                except Exception:
+                    pass
+        clear_eqsc_auth_block(mgr, url)
         mc = cfg.message_config
         flags = {
             "eqsc_parse_jma_eew": bool(getattr(mc, "eqsc_parse_jma_eew", True)),
@@ -199,6 +286,9 @@ async def maybe_send_eqsc_auth(mgr, websocket: Any, url: str, source_name: str) 
             "eqsc_parse_volcano": bool(getattr(mc, "eqsc_parse_volcano", False)),
         }
         scopes = build_eqsc_scopes(flags) or ["ALL"]
+        if getattr(mgr, "_eqsc_auth_scopes", None) is None:
+            mgr._eqsc_auth_scopes = {}
+        mgr._eqsc_auth_scopes[url] = list(scopes)
         payload = build_respond_authentication_message(token, scopes, include_training=False)
         await websocket.send(payload)
         mgr._eqsc_auth_status[url] = ("pending", f"已发送鉴权（scopes={scopes}）")
@@ -206,18 +296,157 @@ async def maybe_send_eqsc_auth(mgr, websocket: Any, url: str, source_name: str) 
     except Exception as e:
         mgr._eqsc_auth_status[url] = ("failed", str(e))
         logger.warning(f"[{source_name}] 发送 EQSC 鉴权失败: {e}")
+        set_eqsc_auth_block(mgr, url, str(e))
+        try:
+            await websocket.close(code=1008, reason="eqsc auth exception")
+        except Exception:
+            pass
+
+
+# 鉴权成功后错峰 request_data，避免首包打满
+_EQSC_REQUEST_DATA_STAGGER_SEC = 1.0
+
+
+async def eqsc_run_staggered_request_data(
+    mgr,
+    websocket: Any,
+    url: str,
+    source_name: str,
+    scopes: List[str],
+) -> None:
+    """鉴权通过后按 scopes 逐条 request_data 拉取最新数据（响应走主 recv 循环）。"""
+    from utils.eqsc_credentials import (
+        build_request_data_message,
+        normalize_eqsc_request_scopes,
+    )
+
+    skip = getattr(mgr, "_eqsc_unsupported_types", None) or set()
+    types = normalize_eqsc_request_scopes(scopes, skip_types=skip)
+    if not types:
+        logger.debug(f"[{source_name}] EQSC 无可 request_data 的 scopes，跳过首拉")
+        return
+    logger.info(
+        f"[{source_name}] 鉴权成功，开始错峰 request_data（{len(types)} 项，间隔 "
+        f"{_EQSC_REQUEST_DATA_STAGGER_SEC:g}s）"
+    )
+    for idx, data_type in enumerate(types):
+        if not mgr._running:
+            break
+        if mgr.connections.get(url) is not websocket:
+            break
+        try:
+            mgr._eqsc_last_request_type = data_type
+            await websocket.send(build_request_data_message(data_type))
+            logger.info(f"[{source_name}] 已发送 EQSC request_data: {data_type}")
+        except Exception as e:
+            logger.warning(f"[{source_name}] 发送 EQSC request_data({data_type}) 失败: {e}")
+            break
+        if idx < len(types) - 1:
+            await asyncio.sleep(_EQSC_REQUEST_DATA_STAGGER_SEC)
+
+
+def _cancel_eqsc_bootstrap(mgr, url: str) -> None:
+    """取消进行中的 EQSC request_data 首拉任务。"""
+    tasks = getattr(mgr, "_eqsc_bootstrap_tasks", None)
+    if not tasks:
+        return
+    task = tasks.pop(url, None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
+def _start_eqsc_bootstrap(
+    mgr,
+    websocket: Any,
+    url: str,
+    source_name: str,
+    scopes: List[str],
+) -> None:
+    """启动鉴权后 request_data 首拉（不阻塞主收包循环）。"""
+    _cancel_eqsc_bootstrap(mgr, url)
+    if getattr(mgr, "_eqsc_bootstrap_tasks", None) is None:
+        mgr._eqsc_bootstrap_tasks = {}
+    task = asyncio.create_task(
+        eqsc_run_staggered_request_data(mgr, websocket, url, source_name, scopes)
+    )
+    mgr._eqsc_bootstrap_tasks[url] = task
+
+    def _done(t: asyncio.Task) -> None:
+        try:
+            t.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.debug(f"[{source_name}] EQSC request_data 首拉结束异常: {e}")
+        store = getattr(mgr, "_eqsc_bootstrap_tasks", None) or {}
+        if store.get(url) is t:
+            store.pop(url, None)
+
+    task.add_done_callback(_done)
 
 
 async def handle_eqsc_control(mgr, *, websocket: Any, url: str, source_name: str, data: Dict[str, Any], msg_type: str, ) -> None:
-    """处理 EQSC 控制帧：request_authentication / authentication_result。"""
+    """处理 EQSC 控制帧：request_authentication / authentication_result / error。"""
     if msg_type == "request_authentication":
         logger.info(f"[{source_name}] 收到 EQSC request_authentication，重新发送鉴权")
         await mgr._maybe_send_eqsc_auth(websocket, url, source_name)
+        return
+    if msg_type == "error":
+        payload = data.get("data") if isinstance(data.get("data"), dict) else data
+        if not isinstance(payload, dict):
+            payload = {}
+        desc = str(
+            payload.get("description") or payload.get("message") or payload.get("msg") or ""
+        ).strip()
+        disconnect = bool(payload.get("disconnect"))
+        action = str(payload.get("suggestedAction") or "").strip().lower()
+        logger.warning(
+            f"[{source_name}] EQSC error: {desc or data}"
+            f"（disconnect={disconnect}, suggestedAction={action or '-'}）"
+        )
+        low_desc = desc.lower()
+        # request_data 类型不被支持：记入黑名单并正常重连，勿当鉴权失败冷却
+        if "unsupported content" in low_desc or "unsupported" in low_desc:
+            bad = str(getattr(mgr, "_eqsc_last_request_type", "") or "").strip()
+            if bad:
+                store = getattr(mgr, "_eqsc_unsupported_types", None)
+                if store is None:
+                    mgr._eqsc_unsupported_types = set()
+                    store = mgr._eqsc_unsupported_types
+                store.add(bad)
+                logger.warning(
+                    f"[{source_name}] 已跳过后续 request_data 类型: {bad}"
+                )
+            _cancel_eqsc_bootstrap(mgr, url)
+            clear_eqsc_auth_block(mgr, url)
+            if disconnect or action == "reconnect":
+                try:
+                    await websocket.close(
+                        code=1000, reason=(desc or "unsupported content")[:120]
+                    )
+                except Exception:
+                    pass
+            return
+        if disconnect or action == "reconnect":
+            # 仅鉴权类错误才拉长冷却；其它错误按普通重连
+            if any(
+                k in low_desc
+                for k in ("auth", "token", "signature", "unauthorized", "invalid key")
+            ):
+                set_eqsc_auth_block(mgr, url, desc or "服务端要求重连")
+            else:
+                clear_eqsc_auth_block(mgr, url)
+            _cancel_eqsc_bootstrap(mgr, url)
+            try:
+                await websocket.close(code=1008, reason=(desc or "eqsc error")[:120])
+            except Exception:
+                pass
         return
     # authentication_result：data 可能为 dict / bool / "200" / "ok"
     raw_payload = data.get("data", data)
     ok = False
     detail = ""
+    result_scopes: List[str] = []
     if isinstance(raw_payload, bool):
         ok = bool(raw_payload)
         detail = "true" if raw_payload else "false"
@@ -257,12 +486,31 @@ async def handle_eqsc_control(mgr, *, websocket: Any, url: str, source_name: str
                             "1", "true", "ok", "success", "yes", "200", "0",
                         )
                     break
+        raw_scopes = payload.get("scopes")
+        if isinstance(raw_scopes, (list, tuple)):
+            result_scopes = [str(s).strip() for s in raw_scopes if str(s).strip()]
+        elif isinstance(raw_scopes, str) and raw_scopes.strip():
+            result_scopes = [raw_scopes.strip()]
     if ok:
+        clear_eqsc_auth_block(mgr, url)
         mgr._eqsc_auth_status[url] = ("ok", detail or "WebSocket 鉴权成功")
         logger.info(f"[{source_name}] EQSC authentication_result 成功: {detail or 'ok'}")
+        if result_scopes:
+            logger.info(f"[{source_name}] EQSC 实际订阅 scopes={result_scopes}")
+        bootstrap_scopes = result_scopes or list(
+            (getattr(mgr, "_eqsc_auth_scopes", None) or {}).get(url) or []
+        )
+        _start_eqsc_bootstrap(mgr, websocket, url, source_name, bootstrap_scopes)
     else:
-        mgr._eqsc_auth_status[url] = ("failed", detail or "WebSocket 鉴权失败")
+        fail_msg = detail or "WebSocket 鉴权失败"
+        mgr._eqsc_auth_status[url] = ("failed", fail_msg)
         logger.warning(f"[{source_name}] EQSC authentication_result 失败: {detail or data}")
+        set_eqsc_auth_block(mgr, url, fail_msg)
+        _cancel_eqsc_bootstrap(mgr, url)
+        try:
+            await websocket.close(code=1008, reason="eqsc authentication_result failed")
+        except Exception:
+            pass
 
 
 async def send_whews_cea_app_auth(mgr, url: str, source_name: str) -> bool:
@@ -304,7 +552,7 @@ async def send_whews_cea_app_auth(mgr, url: str, source_name: str) -> bool:
 
 
 async def handle_whews_cea_control(mgr, url: str, source_name: str, data: Dict[str, Any] ) -> None:
-    """处理 WeJet CEA 的 hello / auth_ok / auth_fail / error。"""
+    """处理 Whews CEA 的 hello / auth_ok / auth_fail / error。"""
     msg_type = str(data.get("type", "")).strip().lower()
     payload = data.get("data") if isinstance(data.get("data"), dict) else {}
 
@@ -355,7 +603,7 @@ async def handle_whews_cea_control(mgr, url: str, source_name: str, data: Dict[s
             mgr._whews_cea_auth_status[url] = ("failed", detail)
             logger.warning(f"[{source_name}] CEA 控制错误: {detail}")
         else:
-            logger.warning(f"[{source_name}] WeJet 错误: {detail}")
+            logger.warning(f"[{source_name}] Whews 错误: {detail}")
         return
 
 
@@ -397,7 +645,7 @@ async def capqht_bootstrap_http_all(mgr, adapter: Any, source_name: str):
 
 async def whews_bootstrap_dedicated_sources(mgr, all_adapter: Any, source_name: str ) -> None:
     """
-    WeJet /ws/all 不含 CMT / NEA / cenc_int / cheji 等专用端点。
+    Whews /ws/all 不含 CMT / NEA / cenc_int / cheji 等专用端点。
     对已勾选解析的源各连一次专用 WS，取首帧补「已解析」与可选上屏。
     """
     try:
@@ -407,7 +655,7 @@ async def whews_bootstrap_dedicated_sources(mgr, all_adapter: Any, source_name: 
             resolve_whews_internal_source,
         )
     except Exception as e:
-        logger.debug(f"[{source_name}] WeJet 专用端点冷启动导入失败: {e}")
+        logger.debug(f"[{source_name}] Whews 专用端点冷启动导入失败: {e}")
         return
     try:
         cfg = Config()
@@ -423,7 +671,7 @@ async def whews_bootstrap_dedicated_sources(mgr, all_adapter: Any, source_name: 
         if not paths:
             return
         logger.info(
-            f"[{source_name}] WeJet 专用端点冷启动：{', '.join(paths)}"
+            f"[{source_name}] Whews 专用端点冷启动：{', '.join(paths)}"
         )
         # 当前活动主机优先，失败再试另一台
         hosts: List[str] = [host] + [h for h in WHEWS_HOSTS if h != host]
@@ -481,8 +729,8 @@ async def whews_bootstrap_dedicated_sources(mgr, all_adapter: Any, source_name: 
             await asyncio.sleep(0.35)
         if ok_n:
             logger.info(
-                f"[{source_name}] WeJet 专用端点冷启动完成：成功 {ok_n}/{len(paths)}"
+                f"[{source_name}] Whews 专用端点冷启动完成：成功 {ok_n}/{len(paths)}"
             )
     except Exception as e:
-        logger.warning(f"[{source_name}] WeJet 专用端点冷启动异常: {e}")
+        logger.warning(f"[{source_name}] Whews 专用端点冷启动异常: {e}")
 

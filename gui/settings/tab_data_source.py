@@ -24,6 +24,7 @@ from config import (
     DATA_PROVIDER_WHEWS,
     DATA_PROVIDER_JIAN,
     DATA_PROVIDER_CAPQHT,
+    DATA_PROVIDER_EQSC,
     CAPQHT_MASTER_KEY,
     CAPQHT_SUB_SOURCE_SPECS,
     CAPQHT_SHORT_TO_PARSE_FLAG,
@@ -43,7 +44,6 @@ from config import (
     WOLFX_CENC_EQLIST_URL,
     WOLFX_JMA_EQLIST_URL,
     NOWQUAKE_CENCINT_WSS_URL,
-    EQSC_WS_URL,
     PANCAKES_WS_ALL_URL,
     pancakes_master_enabled,
     sync_weather_source_to_provider,
@@ -60,7 +60,7 @@ from gui.settings.tab_data_source_main import build_main_panels
 from gui.settings.tab_data_source_aux import build_aux_panels
 
 def build(win) -> None:
-    """创建数据源设置标签页（主数据源三选一 + 全局辅助源）。"""
+    """创建数据源设置标签页（主数据源四选一 + 全局辅助源）。"""
     w = _ui()
     _FittingScrollArea = w._FittingScrollArea
     _prepare_scroll_body = w._prepare_scroll_body
@@ -92,7 +92,7 @@ def build(win) -> None:
     scroll_layout.setSpacing(SPACING_BLOCK)
 
 
-    # 顶部：主数据源三选一
+    # 顶部：主数据源四选一（Whews / Jian / CAPQHT / EQSC）
     group_provider = QGroupBox("主数据源")
     _prep_groupbox(group_provider)
     gp_layout = QVBoxLayout(group_provider)
@@ -101,15 +101,22 @@ def build(win) -> None:
     provider_row = QHBoxLayout()
     provider_row.setSpacing(24)
     win.data_provider_group = QButtonGroup(win)
-    win.radio_provider_whews = QRadioButton("WeJet")
+    win.radio_provider_whews = QRadioButton("Whews")
     win.radio_provider_jian = QRadioButton("Jian Project")
     win.radio_provider_capqht = QRadioButton("CAPQHT")
-    for rb in (win.radio_provider_whews, win.radio_provider_jian, win.radio_provider_capqht):
+    win.radio_provider_eqsc = QRadioButton("EQSC")
+    for rb in (
+        win.radio_provider_whews,
+        win.radio_provider_jian,
+        win.radio_provider_capqht,
+        win.radio_provider_eqsc,
+    ):
         _set_widget_style(rb, STYLE_PROVIDER_RADIO)
         provider_row.addWidget(rb)
     win.data_provider_group.addButton(win.radio_provider_whews, 0)
     win.data_provider_group.addButton(win.radio_provider_jian, 1)
     win.data_provider_group.addButton(win.radio_provider_capqht, 2)
+    win.data_provider_group.addButton(win.radio_provider_eqsc, 3)
     provider_row.addStretch()
     gp_layout.addLayout(provider_row)
     provider_hint = QLabel("保存后切换主数据源并重新连接。")
@@ -126,35 +133,44 @@ def build(win) -> None:
     win._yield_to_main_loop()
 
     def _update_data_provider_panels_visible():
-        """切换主数据源时显示/隐藏 WeJet / Jian / CAPQHT 面板。"""
+        """切换主数据源时显示/隐藏 Whews / Jian / CAPQHT / EQSC 面板。"""
         win.ds_panel_whews.setVisible(win.radio_provider_whews.isChecked())
         win.ds_panel_jian.setVisible(win.radio_provider_jian.isChecked())
         if hasattr(win, "ds_panel_capqht"):
             win.ds_panel_capqht.setVisible(win.radio_provider_capqht.isChecked())
+        if hasattr(win, "ds_panel_eqsc"):
+            win.ds_panel_eqsc.setVisible(win.radio_provider_eqsc.isChecked())
 
     def _sync_weather_checkboxes_to_provider():
-        """主源切换时：若气象已开，勾选迁到当前主源面板；CAPQHT 无气象则全关。"""
+        """主源切换时：气象勾选跟随当前主源；CAPQHT/EQSC 无气象则暂关，切回后按意向恢复。"""
         jian_cb = getattr(win, "jian_parse_weather_cb", None)
         whews_cb = getattr(win, "whews_parse_weatheralarm_cb", None)
         if jian_cb is None or whews_cb is None:
             return
-        want_capqht = (
-            hasattr(win, "radio_provider_capqht")
-            and win.radio_provider_capqht.isChecked()
+        want_no_weather = (
+            (hasattr(win, "radio_provider_capqht") and win.radio_provider_capqht.isChecked())
+            or (hasattr(win, "radio_provider_eqsc") and win.radio_provider_eqsc.isChecked())
         )
         any_on = jian_cb.isChecked() or whews_cb.isChecked()
+        if any_on:
+            win._weather_wanted = True
+        wanted = bool(getattr(win, "_weather_wanted", False)) or any_on
         win._weather_mutex_sync = True
+        win._weather_provider_sync = True
         try:
-            if want_capqht:
+            if want_no_weather:
+                # 仅隐藏勾选；保留 _weather_wanted，避免切回 Jian/Whews 后气象被清掉
                 whews_cb.setChecked(False)
                 jian_cb.setChecked(False)
                 return
-            if not any_on:
+            if not wanted:
                 return
             want_whews = win.radio_provider_whews.isChecked()
             whews_cb.setChecked(want_whews)
             jian_cb.setChecked(not want_whews)
+            win._weather_wanted = True
         finally:
+            win._weather_provider_sync = False
             win._weather_mutex_sync = False
 
     def _on_data_provider_toggled(_checked: bool = False):
@@ -176,8 +192,6 @@ def build(win) -> None:
             win.aux_panels_container.setVisible(on)
         if hasattr(win, "aux_panel_wolfx"):
             win.aux_panel_wolfx.setVisible(on)
-        if hasattr(win, "aux_panel_eqsc"):
-            win.aux_panel_eqsc.setVisible(on)
         if hasattr(win, "aux_panel_p2p"):
             win.aux_panel_p2p.setVisible(on)
         if hasattr(win, "aux_panel_pancakes"):
@@ -186,12 +200,26 @@ def build(win) -> None:
     win._update_aux_panels_visible = _update_aux_panels_visible
     win._sync_weather_checkboxes_to_provider = _sync_weather_checkboxes_to_provider
 
+    # 初始气象意向：配置里已开，或当前主源面板勾选
+    jian_w = getattr(win, "jian_parse_weather_cb", None)
+    whews_w = getattr(win, "whews_parse_weatheralarm_cb", None)
+    win._weather_wanted = bool(
+        getattr(win.config.message_config, "_weather_wanted", False)
+        or (jian_w is not None and jian_w.isChecked())
+        or (whews_w is not None and whews_w.isChecked())
+        or bool(getattr(win.config.message_config, "jian_parse_weather", False))
+        or bool(getattr(win.config.message_config, "whews_parse_weatheralarm", False))
+    )
+
     win.radio_provider_whews.toggled.connect(_on_data_provider_toggled)
     win.radio_provider_jian.toggled.connect(_on_data_provider_toggled)
     win.radio_provider_capqht.toggled.connect(_on_data_provider_toggled)
+    win.radio_provider_eqsc.toggled.connect(_on_data_provider_toggled)
     win.aux_sources_master_cb.toggled.connect(lambda _: _update_aux_panels_visible())
     _update_data_provider_panels_visible()
     _update_aux_panels_visible()
+    # 打开设置时若主源为 Jian/Whews 且有气象意向，确保勾在当前主源上
+    _sync_weather_checkboxes_to_provider()
 
     scroll_layout.addStretch()
 

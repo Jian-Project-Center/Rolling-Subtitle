@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""WeJet 适配器包。"""
+"""Whews 适配器包。"""
 from adapters.whews.adapter import WhewsAdapter
 from adapters.whews.helpers import (
     WHEWS_DEDICATED_BOOTSTRAP_PATHS,

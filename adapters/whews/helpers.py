@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""WeJet 适配器：常量与模块级辅助。"""
+"""Whews 适配器：常量与模块级辅助。"""
 from __future__ import annotations
 
 import json
@@ -15,13 +15,13 @@ from utils import timezone_utils
 
 logger = get_logger()
 
-# WeJet CEA 已恢复：需 WAuth + App 鉴权；不再整源丢弃
+# Whews CEA 已恢复：需 WAuth + App 鉴权；不再整源丢弃
 WHEWS_SKIP_SOURCES = frozenset()
 
 
 
 def _is_whews_training(data: Dict[str, Any]) -> bool:
-    """判断 WeJet 业务载荷是否为训练报（全部源统一跳过）。"""
+    """判断 Whews 业务载荷是否为训练报（全部源统一跳过）。"""
     if not isinstance(data, dict):
         return False
     for key in ("isTraining", "is_training", "training", "isDrill", "is_drill", "drill"):
@@ -42,7 +42,7 @@ def _is_whews_training(data: Dict[str, Any]) -> bool:
 
 
 def _is_whews_cea_source(short: str) -> bool:
-    """判断是否为 WeJet CEA / CEA-PR 源名。"""
+    """判断是否为 Whews CEA / CEA-PR 源名。"""
     s = (short or "").strip().lower().replace("_", "-")
     return s in ("cea", "cea-pr", "cea_pr", "cea_all") or s.startswith("cea-")
 

@@ -8,13 +8,27 @@ import json
 import time
 from typing import Any, Dict, Optional
 
-from config import Config
+from config import (
+    Config,
+    is_whews_url,
+    is_whews_cea_endpoint,
+    is_ws_url_enabled,
+    is_custom_data_source_url,
+)
 from utils.logger import get_logger
 from utils.message_processor import warning_shock_validity_remaining_seconds
 from data_sources.ws_constants import (
     WOLFX_QUERY_STAGGER_INTERVAL_SEC,
     WOLFX_QUERY_RESPONSE_DEADLINE_SEC,
     WOLFX_QUERY_RECV_CHUNK_SEC,
+    WOLFX_DIRECT_SOURCE_TYPES,
+    WOLFX_EEW_JSON_TYPES,
+    WOLFX_LIST_JSON_TYPES,
+)
+from data_sources.ws_helpers import (
+    _apply_bulk_dispatch_limit,
+    _dispatch_parsed_message,
+    _emit_bulk_parse_status,
 )
 
 logger = get_logger()
@@ -115,29 +129,31 @@ async def process_message(mgr, message: str, adapter: Any, source_name: str, url
     """
     try:
         mgr._mark_message_received(url, source_name)
-        if isinstance(message, str):
-            message_text = message.strip().lower()
-            if message_text == "heartbeat":
-                mgr._mark_heartbeat_received(url, source_name)
-                if mgr._is_eqsc_url(url) and websocket is not None:
-                    try:
-                        await websocket.send(message)
-                        logger.debug(f"[{source_name}] 已回显 EQSC 文本心跳")
-                    except Exception as e:
-                        logger.warning(f"[{source_name}] 回显 EQSC 心跳失败: {e}")
-                else:
-                    logger.debug(f"[{source_name}] 收到文本心跳消息")
-                return
-            if message_text == "ping":
-                mgr._mark_ping_received(url, source_name)
-                logger.debug(f"[{source_name}] 收到文本 ping")
-                return
-            if message_text == "pong":
-                mgr._mark_pong_received(url, source_name)
-                logger.debug(f"[{source_name}] 收到文本 pong")
-                return
+        # bytes / memoryview 先解码，避免 sanitize 时 str(bytes) 变成 b'...' 无法解析
+        if not isinstance(message, str):
+            message = mgr._normalize_recv_text(message)
+        message_text = message.strip().lower()
+        if message_text == "heartbeat":
+            mgr._mark_heartbeat_received(url, source_name)
+            if mgr._is_eqsc_url(url) and websocket is not None:
+                try:
+                    await websocket.send(message)
+                    logger.debug(f"[{source_name}] 已回显 EQSC 文本心跳")
+                except Exception as e:
+                    logger.warning(f"[{source_name}] 回显 EQSC 心跳失败: {e}")
+            else:
+                logger.debug(f"[{source_name}] 收到文本心跳消息")
+            return
+        if message_text == "ping":
+            mgr._mark_ping_received(url, source_name)
+            logger.debug(f"[{source_name}] 收到文本 ping")
+            return
+        if message_text == "pong":
+            mgr._mark_pong_received(url, source_name)
+            logger.debug(f"[{source_name}] 收到文本 pong")
+            return
 
-        # 解析JSON（WeJet 首连数组偶发 updates:016 等非法前导零）
+        # 解析JSON（Whews 首连数组偶发 updates:016 等非法前导零）
         try:
             data = json.loads(message)
         except json.JSONDecodeError:
@@ -145,7 +161,11 @@ async def process_message(mgr, message: str, adapter: Any, source_name: str, url
             try:
                 data = json.loads(cleaned_message)
             except (json.JSONDecodeError, ValueError, TypeError):
-                logger.warning(f"[{source_name}] JSON解析失败，跳过消息")
+                preview = (cleaned_message or message or "")[:120].replace("\n", " ")
+                logger.warning(
+                    f"[{source_name}] JSON解析失败，跳过消息"
+                    + (f"：{preview}" if preview else "")
+                )
                 return
         
         # 跳过心跳消息（记录状态，不下发业务）
@@ -166,6 +186,7 @@ async def process_message(mgr, message: str, adapter: Any, source_name: str, url
             if mgr._is_eqsc_url(url) and msg_type in (
                 "request_authentication",
                 "authentication_result",
+                "error",
             ):
                 await mgr._handle_eqsc_control(
                     websocket=websocket,
@@ -183,7 +204,7 @@ async def process_message(mgr, message: str, adapter: Any, source_name: str, url
                 mgr._mark_pong_received(url, source_name)
                 logger.debug(f"[{source_name}] 收到 pong 消息")
                 return
-            # WeJet CEA App 控制帧（hello / auth_ok / auth_fail / error）
+            # Whews CEA App 控制帧（hello / auth_ok / auth_fail / error）
             if is_whews_url(url or "") and msg_type in (
                 "hello",
                 "auth_ok",
@@ -222,7 +243,7 @@ async def process_message(mgr, message: str, adapter: Any, source_name: str, url
                     _dispatch_parsed_message(mgr, parsed_data, actual_source, source_name)
         # 无界科技 /ws/all 首连为 JSON 数组
         elif isinstance(data, list) and str(data_source_type).startswith("whews"):
-            logger.info(f"[{source_name}] 收到 WeJet 首连数组，共 {len(data)} 帧")
+            logger.info(f"[{source_name}] 收到 Whews 首连数组，共 {len(data)} 帧")
             all_parsed_data = await asyncio.to_thread(adapter.parse_all_sources, data)
             _emit_bulk_parse_status(mgr, all_parsed_data, source_name)
             for parsed_data in _apply_bulk_dispatch_limit(all_parsed_data):
@@ -345,7 +366,16 @@ async def process_message(mgr, message: str, adapter: Any, source_name: str, url
             else:
                 batch = []
             if not batch:
-                logger.debug(f"[{source_name}] 数据无效或被过滤")
+                if mgr._is_eqsc_url(url):
+                    raw_type = ""
+                    if isinstance(data, dict):
+                        raw_type = str(data.get("type") or data.get("Type") or "")
+                    logger.debug(
+                        f"[{source_name}] 数据无效或被过滤"
+                        f"（type={raw_type or '?'} len={len(message) if isinstance(message, str) else 'n/a'}）"
+                    )
+                else:
+                    logger.debug(f"[{source_name}] 数据无效或被过滤")
                 return
             for parsed_data in batch:
                 if suppress_tts:
@@ -357,15 +387,25 @@ async def process_message(mgr, message: str, adapter: Any, source_name: str, url
                 ):
                     from adapters.eqsc_adapter import EqscAdapter
                     if isinstance(adapter, EqscAdapter):
+                        ws_cfg = Config().ws_config
                         login_key = (
-                            getattr(Config().ws_config, "eqsc_login_token", "") or ""
+                            getattr(ws_cfg, "eqsc_login_token", "") or ""
                         ).strip()
+                        refresh = (
+                            getattr(ws_cfg, "eqsc_refresh_token", "") or ""
+                        ).strip()
+                        refresh_exp = float(
+                            getattr(ws_cfg, "eqsc_refresh_expire_at", 0) or 0
+                        )
                         detail = None
-                        if login_key:
+                        if login_key or refresh:
                             detail = await asyncio.to_thread(
                                 adapter.fetch_intensity_detail,
                                 str(parsed_data.get("event_id")),
                                 login_key,
+                                12.0,
+                                persisted_refresh=refresh,
+                                persisted_refresh_expire_at=refresh_exp,
                             )
                         if detail:
                             parsed_data = detail
